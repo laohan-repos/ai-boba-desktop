@@ -1,0 +1,30 @@
+appId: com.vomate.desktop
+productName: Vomate Desktop
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+asar: true
+npmRebuild: false
+win:
+  extraResources:
+    - from: native/bin
+      to: virtual-camera
+      filter:
+        - '*.exe'
+  target:
+    - nsis
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+mac:
+  target:
+    - dmg
+  category: public.app-category.developer-tools
+linux:
+  target:
+    - AppImage
+  category: Development

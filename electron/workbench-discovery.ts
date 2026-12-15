@@ -66,7 +66,7 @@ export class WorkbenchDiscovery {
   private status: WorkbenchDiscoveryStatus = {
     revision: 0,
     state: 'searching',
-    message: '正在发现 Mac 工作台…',
+    message: '正在发现播吧工作台…',
   }
 
   constructor(private readonly options: DiscoveryOptions) {}
@@ -82,7 +82,7 @@ export class WorkbenchDiscovery {
     if (this.running) return
     this.running = true
     this.generation++
-    this.update('searching', '正在发现 Mac 工作台…')
+    this.update('searching', '正在发现播吧工作台…')
     this.openNetwork()
     this.seedKnownAddresses()
     if (this.options.cacheFile) {
@@ -98,7 +98,7 @@ export class WorkbenchDiscovery {
             validPort(saved.port)
           ) {
             this.candidates.set('saved', {
-              name: typeof saved.name === 'string' ? saved.name.slice(0, 100) : 'Mac 工作台',
+              name: typeof saved.name === 'string' ? saved.name.slice(0, 100) : '播吧工作台',
               addresses: [saved.address],
               port: saved.port,
               source: 'saved',
@@ -130,7 +130,7 @@ export class WorkbenchDiscovery {
         source: 'saved',
       })
     this.lastAttempts.clear()
-    this.update('searching', '正在重新发现 Mac 工作台…')
+    this.update('searching', '正在重新发现播吧工作台…')
     this.closeNetwork()
     this.openNetwork()
     this.schedule(0)
@@ -235,7 +235,7 @@ export class WorkbenchDiscovery {
           continue
         if (!validPort(port)) continue
         this.candidates.set('known:' + url.origin, {
-          name: 'Mac 工作台',
+          name: '播吧工作台',
           addresses: [url.hostname],
           port,
           source: 'known',
@@ -371,7 +371,7 @@ export class WorkbenchDiscovery {
           origin,
           ...capabilities,
         }
-        this.update('found', '已发现 Mac 工作台 ' + address + ':' + candidate.port, this.current)
+        this.update('found', '已发现播吧工作台 ' + address + ':' + candidate.port, this.current)
         if (changed) this.saveCache(this.current)
         return
       }
@@ -389,7 +389,7 @@ export class WorkbenchDiscovery {
         ? '工作台连接已断开，正在自动重试。'
         : announced
           ? '发现了工作台公告，但暂时无法验证连接，正在重试。'
-          : '未连接到 Mac 工作台，正在自动重试；也可手动输入地址。',
+          : '未连接到播吧工作台，正在自动重试；也可手动输入地址。',
     )
     // A new browser also refreshes address records after the Mac changes its IP.
     for (const network of this.networks) this.browse(network)

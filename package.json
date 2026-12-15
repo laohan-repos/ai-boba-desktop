@@ -1,8 +1,8 @@
 {
   "name": "vomate-live",
-  "version": "0.1.1",
+  "version": "0.3.0",
   "private": true,
-  "description": "Electron + React + shadcn/ui desktop starter",
+  "description": "播吧伴侣，接收播吧工作台画面，支持录制与虚拟摄像头输出。",
   "author": "Vomate",
   "license": "MIT",
   "type": "module",
@@ -17,6 +17,7 @@
     "typecheck": "tsc -b",
     "lint": "eslint .",
     "format": "prettier --write .",
+    "test:camera": "node scripts/build-virtual-camera.mjs --probe && node scripts/test-camera.mjs",
     "build:camera": "node scripts/build-virtual-camera.mjs",
     "build": "npm run typecheck && npm run build:camera && electron-vite build",
     "test": "npm run build && playwright test",

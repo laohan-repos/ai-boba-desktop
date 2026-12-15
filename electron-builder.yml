@@ -1,5 +1,5 @@
 appId: com.vomate.desktop
-productName: Vomate Desktop
+productName: 播吧伴侣
 icon: public/vomate-logo.png
 directories:
   output: release
@@ -9,16 +9,22 @@ files:
 asar: true
 npmRebuild: false
 win:
+  artifactName: "播吧伴侣 ${version} ${arch}.${ext}"
   extraResources:
     - from: native/bin
       to: virtual-camera
       filter:
-        - '*.exe'
+        - vomate-camera.exe
+        - BobaCamera.dll
   target:
     - nsis
   signExecutable: false
 nsis:
+  include: build/camera.nsh
   oneClick: false
+  perMachine: false
+  selectPerMachineByDefault: false
+  allowElevation: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: always
 mac:
@@ -26,6 +32,11 @@ mac:
     - dmg
   category: public.app-category.developer-tools
   extendInfo:
+    NSLocalNetworkUsageDescription: 用于在局域网内发现并连接播吧工作台。
+    NSBonjourServices:
+      - _vomate-web._tcp
+    NSCameraUsageDescription: 用于为直播画面添加摄像头。
+    NSScreenCaptureUsageDescription: 用于展示选定的应用窗口、网页和屏幕画面。
     NSAudioCaptureUsageDescription: 允许将电脑正在播放的声音录进视频。
     NSMicrophoneUsageDescription: 允许识别和录制你选择的麦克风或音频输入设备。
 linux:

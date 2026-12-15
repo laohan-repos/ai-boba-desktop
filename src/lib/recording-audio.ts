@@ -1,9 +1,18 @@
 import type { RecordingAudioChannel, RecordingAudioSource } from '../../shared/types'
 
 type AudioSource = Exclude<RecordingAudioSource, 'none'>
+type SingleSource = Exclude<AudioSource, 'both'>
+
+export function needsSystemAudio(source: RecordingAudioSource) {
+  return source === 'system' || source === 'both'
+}
+
+export function needsInputAudio(source: RecordingAudioSource) {
+  return source === 'input' || source === 'both'
+}
 
 export interface RecordingAudioCapture {
-  sourceTrack: MediaStreamTrack
+  sourceTracks: MediaStreamTrack[]
   track: MediaStreamTrack
   stop: () => void
 }
@@ -16,7 +25,11 @@ export function stopTracks(stream: MediaStream | null) {
   stream?.getTracks().forEach((track) => track.stop())
 }
 
-async function requestAudio(source: AudioSource, deviceId: string, channel: RecordingAudioChannel) {
+async function requestAudio(
+  source: SingleSource,
+  deviceId: string,
+  channel: RecordingAudioChannel,
+) {
   try {
     if (source === 'system') {
       // Keep the required video track alive for the capture session; record the existing preview.
@@ -51,63 +64,87 @@ async function requestAudio(source: AudioSource, deviceId: string, channel: Reco
 
 function routeChannels(
   context: AudioContext,
-  sourceTrack: MediaStreamTrack,
-  channel: Exclude<RecordingAudioChannel, 'original'>,
-): MediaStream {
-  const source = context.createMediaStreamSource(new MediaStream([sourceTrack]))
-  const output = new MediaStreamAudioDestinationNode(context, {
-    channelCount: channel === 'stereo' ? 2 : 1,
+  sourceTracks: MediaStreamTrack[],
+  channel: RecordingAudioChannel,
+  output: MediaStreamAudioDestinationNode,
+) {
+  // A single mix bus keeps the file to one audio track. Never connect to speakers.
+  // Upmix mono microphones before selecting a side, and leave headroom for both inputs.
+  const mix = new GainNode(context, {
+    gain: 1 / sourceTracks.length,
+    channelCount: 2,
     channelCountMode: 'explicit',
     channelInterpretation: 'speakers',
   })
+  for (const track of sourceTracks) {
+    context.createMediaStreamSource(new MediaStream([track])).connect(mix)
+  }
   if (channel === 'left' || channel === 'right') {
-    // Upmix mono devices before splitting so either side can record the mono signal.
-    const stereo = new GainNode(context, {
-      channelCount: 2,
-      channelCountMode: 'explicit',
-      channelInterpretation: 'speakers',
-    })
     const splitter = context.createChannelSplitter(2)
-    source.connect(stereo).connect(splitter)
+    mix.connect(splitter)
     splitter.connect(output, channel === 'left' ? 0 : 1)
   } else {
-    source.connect(output)
+    mix.connect(output)
   }
-  return output.stream
 }
 
 export async function openRecordingAudio(
   source: AudioSource,
   deviceId: string,
   channel: RecordingAudioChannel,
+  signal?: AbortSignal,
 ): Promise<RecordingAudioCapture> {
-  let captured: MediaStream | null = null
+  signal?.throwIfAborted()
+  const captured: MediaStream[] = []
+  const sourceTracks: MediaStreamTrack[] = []
   let output: MediaStream | null = null
   let stopped = false
-  const context = channel === 'original' ? null : new AudioContext()
+  const context = source !== 'both' && channel === 'original' ? null : new AudioContext()
   const stop = () => {
     if (stopped) return
     stopped = true
+    signal?.removeEventListener('abort', stop)
     stopTracks(output)
-    stopTracks(captured)
+    captured.forEach(stopTracks)
     if (context && context.state !== 'closed') void context.close().catch(() => undefined)
   }
+  signal?.addEventListener('abort', stop, { once: true })
 
   try {
-    // Start both operations during the recording button's user gesture.
+    // Start display capture during the click. Only ask for microphone access if it succeeds.
     const ready = context?.resume().then(
       () => true,
       () => false,
     )
-    captured = await requestAudio(source, deviceId, channel)
-    const sourceTrack = captured.getAudioTracks().find((track) => track.readyState === 'live')
-    if (!sourceTrack) {
-      throw new Error(source === 'system' ? SYSTEM_AUDIO_UNAVAILABLE : INPUT_AUDIO_UNAVAILABLE)
+    const sources: SingleSource[] = source === 'both' ? ['system', 'input'] : [source]
+    for (const kind of sources) {
+      const stream = await requestAudio(kind, deviceId, channel)
+      // A permissions prompt can outlive the test panel or the recorder window.
+      if (stopped) {
+        stopTracks(stream)
+        throw new Error('已取消声音采集。')
+      }
+      captured.push(stream)
+      const track = stream.getAudioTracks().find((t) => t.readyState === 'live')
+      if (!track) {
+        throw new Error(kind === 'system' ? SYSTEM_AUDIO_UNAVAILABLE : INPUT_AUDIO_UNAVAILABLE)
+      }
+      sourceTracks.push(track)
     }
-    if (!context || channel === 'original') return { sourceTrack, track: sourceTrack, stop }
+    if (!context) return { sourceTracks, track: sourceTracks[0], stop }
     if (!(await ready)) throw new Error('无法应用所选声道，请重新选择后重试。')
-    output = routeChannels(context, sourceTrack, channel)
-    return { sourceTrack, track: output.getAudioTracks()[0], stop }
+    signal?.throwIfAborted()
+    if (sourceTracks.some((track) => track.readyState !== 'live')) {
+      throw new Error('声音来源已断开，请检查设备后重试。')
+    }
+    const destination = new MediaStreamAudioDestinationNode(context, {
+      channelCount: channel === 'stereo' || channel === 'original' ? 2 : 1,
+      channelCountMode: 'explicit',
+      channelInterpretation: 'speakers',
+    })
+    output = destination.stream
+    routeChannels(context, sourceTracks, channel, destination)
+    return { sourceTracks, track: output.getAudioTracks()[0], stop }
   } catch (error) {
     stop()
     throw error

@@ -1,0 +1,4 @@
+LIBRARY BobaCamera
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

@@ -19,7 +19,7 @@ export interface AppMetrics {
   processes: Array<{ pid: number; type: string; cpu: number; memoryKiB: number }>
 }
 export interface RecordingProfile {
-  resolution: 1080 | 1440
+  resolution: 720 | 1080 | 1440
   fps: 30 | 60
   mbps: number
 }
@@ -63,7 +63,11 @@ export interface DesktopAPI extends StorageAPI, RemoteAPI {
   discardRecording: (id: string) => Promise<void>
   revealRecording: (id: string) => Promise<void>
   getVirtualCameraStatus: () => Promise<VirtualCameraStatus>
-  startVirtualCamera: (binding: PreviewBinding) => Promise<VirtualCameraStatus>
+  installVirtualCamera: () => Promise<VirtualCameraStatus>
+  startVirtualCamera: (
+    binding: PreviewBinding,
+    output?: Pick<RecordingProfile, 'resolution' | 'fps'>,
+  ) => Promise<VirtualCameraStatus>
   stopVirtualCamera: () => Promise<VirtualCameraStatus>
   onVirtualCameraStatus: (callback: (status: VirtualCameraStatus) => void) => () => void
   onPreviewError: (callback: (message: string) => void) => () => void
@@ -89,7 +93,7 @@ export interface WorkbenchDiscoveryStatus {
 }
 
 export type RecordingLayout = 'landscape' | 'portrait'
-export type RecordingAudioSource = 'none' | 'system' | 'input'
+export type RecordingAudioSource = 'none' | 'system' | 'input' | 'both'
 export const RECORDING_AUDIO_CHANNELS = ['original', 'mono', 'stereo', 'left', 'right'] as const
 export type RecordingAudioChannel = (typeof RECORDING_AUDIO_CHANNELS)[number]
 export type VideoFormat = 'mp4' | 'webm'
@@ -98,10 +102,12 @@ export const VIDEO_FRAME_RATE = 60
 export interface VirtualCameraStatus {
   supported: boolean
   installed: boolean
+  componentUnavailable?: boolean
   running: boolean
   device: string
   acceleration?: 'gpu'
   adapter?: string
+  frameRate?: number
   width?: number
   height?: number
   message?: string
@@ -158,6 +164,7 @@ export const IPC_CHANNELS = {
   discardRecording: 'recording:discard',
   revealRecording: 'recording:reveal',
   virtualCameraStatus: 'virtual-camera:status',
+  virtualCameraInstall: 'virtual-camera:install',
   virtualCameraStart: 'virtual-camera:start',
   virtualCameraStop: 'virtual-camera:stop',
   virtualCameraChanged: 'virtual-camera:changed',

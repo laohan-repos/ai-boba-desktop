@@ -59,47 +59,40 @@ export function AudioTest({
   const [test, setTest] = useState<RecordingAudioCapture | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const request = useRef(0)
-  const active = useRef<RecordingAudioCapture | null>(null)
-  useEffect(
-    () => () => {
-      request.current++
-      active.current?.stop()
-    },
-    [],
-  )
+  const active = useRef<AbortController | null>(null)
+  useEffect(() => () => active.current?.abort(), [])
   function stop() {
-    request.current++
-    active.current?.stop()
+    active.current?.abort()
     active.current = null
+    setBusy(false)
     setTest(null)
   }
   async function start() {
-    const token = ++request.current
+    if (active.current) return
+    const controller = new AbortController()
+    active.current = controller
+    const { signal } = controller
     setBusy(true)
     setError('')
     try {
-      const capture = await openRecordingAudio(source, inputId, channel)
-      if (token !== request.current) {
-        capture.stop()
-        return
+      const capture = await openRecordingAudio(source, inputId, channel, signal)
+      if (signal.aborted) return
+      function onEnded() {
+        stop()
+        setError('设备已断开，请检查音源。')
       }
-      active.current = capture
-      capture.sourceTrack.addEventListener(
-        'ended',
-        () => {
-          if (token === request.current) {
-            stop()
-            setError('设备已断开，请检查音源。')
-          }
-        },
-        { once: true },
-      )
+      for (const track of new Set([...capture.sourceTracks, capture.track])) {
+        track.addEventListener('ended', onEnded, { once: true, signal })
+        if (track.readyState === 'ended') return onEnded()
+      }
       setTest(capture)
     } catch (e) {
-      if (token === request.current) setError((e as Error).message)
+      if (!signal.aborted) {
+        active.current = null
+        setError((e as Error).message)
+      }
     } finally {
-      if (token === request.current) setBusy(false)
+      if (!signal.aborted) setBusy(false)
     }
   }
   return (
@@ -107,16 +100,16 @@ export function AudioTest({
       <div className="flex items-center gap-4">
         <Button
           variant="outline"
-          disabled={disabled || busy}
-          onClick={() => (test ? stop() : void start())}
+          disabled={disabled && !test && !busy}
+          onClick={() => (test || busy ? stop() : void start())}
         >
-          {test ? '结束试音' : busy ? '检测中…' : '开始试音'}
+          {test ? '结束试音' : busy ? '取消试音' : '开始试音'}
         </Button>
         {test && <AudioMeter track={test.track} />}
       </div>
       <p className="text-xs text-muted-foreground">
         {test
-          ? '正在检测 ' + (test.sourceTrack.label || '已选设备')
+          ? '正在检测 ' + test.sourceTracks.map((t) => t.label || '已选设备').join(' + ')
           : '试音只检测电平，不保存声音。'}
       </p>
       {error && (

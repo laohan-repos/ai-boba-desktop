@@ -1,5 +1,6 @@
 import { AudioTest } from './audio-meter'
-import { profiles } from '@/lib/recording-profile'
+import { needsInputAudio, needsSystemAudio } from '@/lib/recording-audio'
+import { OutputSettings } from './output-settings'
 import { actions, getShortcut, type Shortcut } from '@/hooks/use-recorder-options'
 import type { useWebRecorder } from '@/hooks/use-web-recorder'
 type Recorder = ReturnType<typeof useWebRecorder>
@@ -15,6 +16,7 @@ const audioSources = [
   { value: 'none', label: '不录声音' },
   { value: 'system', label: '电脑声音' },
   { value: 'input', label: '输入设备' },
+  { value: 'both', label: '电脑声音 + 麦克风' },
 ] as const
 
 const audioChannels = [
@@ -202,81 +204,10 @@ function AudioInputSetting({ value, onChange }: { value: string; onChange: (id: 
 }
 
 function Options({ r }: { r: Recorder }) {
-  const { profile, preset } = r.options
   const [issue, setIssue] = useState('')
-  const custom = preset === '自定义'
   return (
     <>
-      <fieldset className="space-y-3" disabled={r.locked}>
-        <label className="block text-sm font-medium">
-          录制画质
-          <select
-            className={selectClassName + ' mt-2'}
-            value={preset}
-            onChange={(e) =>
-              r.configure({ preset: e.target.value, profile: profiles[e.target.value] || profile })
-            }
-          >
-            {Object.entries(profiles).map(([name, p]) => (
-              <option key={name} value={name}>
-                {name} · {p.resolution}p / {p.fps} FPS / {p.mbps} Mbps
-              </option>
-            ))}
-            <option>自定义</option>
-          </select>
-        </label>
-        {custom && (
-          <div className="grid grid-cols-3 gap-2 text-xs">
-            <label>
-              分辨率
-              <select
-                className={selectClassName}
-                value={profile.resolution}
-                onChange={(e) =>
-                  r.configure({
-                    profile: { ...profile, resolution: Number(e.target.value) as 1080 | 1440 },
-                  })
-                }
-              >
-                <option value={1080}>1080p</option>
-                <option value={1440}>1440p</option>
-              </select>
-            </label>
-            <label>
-              目标帧率
-              <select
-                className={selectClassName}
-                value={profile.fps}
-                onChange={(e) =>
-                  r.configure({ profile: { ...profile, fps: Number(e.target.value) as 30 | 60 } })
-                }
-              >
-                <option value={30}>30 FPS</option>
-                <option value={60}>60 FPS</option>
-              </select>
-            </label>
-            <label>
-              视频码率
-              <select
-                className={selectClassName}
-                value={profile.mbps}
-                onChange={(e) =>
-                  r.configure({ profile: { ...profile, mbps: Number(e.target.value) } })
-                }
-              >
-                {Array.from({ length: 21 }, (_, i) => (
-                  <option key={i} value={i + 4}>
-                    {i + 4} Mbps
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        )}
-        <p className="text-xs text-muted-foreground">
-          录像格式 {r.format.toUpperCase()}，虚拟摄像头保持 1440p / 60 FPS。
-        </p>
-      </fieldset>
+      <OutputSettings r={r} />
       <div className="mt-5 space-y-2">
         <p className="text-sm font-medium">窗口快捷键</p>
         <p className="text-xs text-muted-foreground">
@@ -370,6 +301,52 @@ export function RecordingSettings({ r }: { r: Recorder }) {
                 最小化到系统托盘
               </label>
             </div>
+            {r.camera?.supported && (
+              <section className="mt-5 space-y-2 border-t pt-4">
+                <div className="flex items-center justify-between text-sm font-medium">
+                  {r.camera.device}
+                  <span className="text-xs text-primary" aria-live="polite">
+                    {r.cameraBusy
+                      ? '正在处理…'
+                      : r.camera.running
+                        ? '正在输出'
+                        : r.camera.componentUnavailable
+                          ? '组件异常'
+                          : r.camera.installed
+                            ? '已就绪'
+                            : '未安装'}
+                  </span>
+                </div>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  开启输出后，在直播软件中选择「{r.camera.device}」。声音请在直播软件中单独设置。
+                </p>
+                {r.camera.message && (
+                  <p className="text-xs text-destructive" role="alert">
+                    {r.camera.message}
+                  </p>
+                )}
+                <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={r.cameraBusy || r.camera.running}
+                    onClick={() => void r.manageCamera('check')}
+                  >
+                    重新检测
+                  </Button>
+                  {!r.camera.componentUnavailable && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={r.cameraBusy || r.camera.running}
+                      onClick={() => void r.manageCamera('install')}
+                    >
+                      {r.camera.installed ? '修复组件' : '安装组件'}
+                    </Button>
+                  )}
+                </div>
+              </section>
+            )}
           </TabsContent>
           <TabsContent value="quality">
             <Options r={r} />
@@ -377,7 +354,7 @@ export function RecordingSettings({ r }: { r: Recorder }) {
           <TabsContent value="sound">
             <fieldset disabled={audioSettingsLocked} className="space-y-3">
               <legend className="mb-2 text-sm font-medium">录制音频</legend>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 {audioSources.map(({ value, label }) => (
                   <label
                     key={value}
@@ -389,8 +366,8 @@ export function RecordingSettings({ r }: { r: Recorder }) {
                       value={value}
                       checked={audioSource === value}
                       disabled={
-                        (value === 'system' && !systemAudioSupported) ||
-                        (value === 'input' && !inputAvailable)
+                        (needsSystemAudio(value) && !systemAudioSupported) ||
+                        (needsInputAudio(value) && !inputAvailable)
                       }
                       onChange={() => onAudioSourceChange(value)}
                       className="size-4 accent-primary"
@@ -415,7 +392,13 @@ export function RecordingSettings({ r }: { r: Recorder }) {
                   </button>
                 </div>
               )}
-              {audioSource === 'input' && inputAvailable && (
+              {needsSystemAudio(audioSource) && (
+                <p className="text-xs text-muted-foreground">
+                  {audioSource === 'both' && '两路声音合成一条音轨，声道设置对混音生效。'}
+                  录制电脑声音时，请在本机点击「开始录制」。
+                </p>
+              )}
+              {needsInputAudio(audioSource) && inputAvailable && (
                 <AudioInputSetting value={audioInputId} onChange={onAudioInputChange} />
               )}
               {audioSource !== 'none' && (
@@ -445,10 +428,10 @@ export function RecordingSettings({ r }: { r: Recorder }) {
                   source={audioSource}
                   inputId={audioInputId}
                   channel={audioChannel}
-                  disabled={r.audioBlocked || (audioSource === 'system' && !r.preview)}
+                  disabled={r.audioBlocked || (needsSystemAudio(audioSource) && !r.preview)}
                 />
               )}
-              {audioSource === 'system' && !r.preview && (
+              {needsSystemAudio(audioSource) && !r.preview && (
                 <p className="text-xs text-muted-foreground">请先加载网页，再试录电脑声音。</p>
               )}
             </fieldset>

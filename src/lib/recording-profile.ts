@@ -7,7 +7,7 @@ export const profiles: Record<string, RecordingProfile> = {
 export function validProfile(p?: RecordingProfile): p is RecordingProfile {
   return (
     !!p &&
-    (p.resolution === 1080 || p.resolution === 1440) &&
+    (p.resolution === 720 || p.resolution === 1080 || p.resolution === 1440) &&
     (p.fps === 30 || p.fps === 60) &&
     Number.isInteger(p.mbps) &&
     p.mbps >= 4 &&
@@ -20,7 +20,7 @@ export function recordingSize(layout: RecordingLayout, profile: RecordingProfile
   return layout === 'portrait' ? { width: y, height: x } : { width: x, height: y }
 }
 
-// A clone allows Chromium to adapt only the recording sink, leaving the preview and OBS at 1440p.
+// A clone lets Chromium adapt only the recording, leaving the preview and camera source independent.
 export async function recordingVideo(
   source: MediaStreamTrack,
   layout: RecordingLayout,

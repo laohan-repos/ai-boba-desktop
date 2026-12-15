@@ -87,6 +87,38 @@ test('loads the recorder with an isolated, restricted bridge and rejects invalid
   await expect(page.getByRole('alert')).toContainText('只支持 http:// 或 https://')
 })
 
+test('shows camera setup only on Windows x64 and can recheck without registering anything', async () => {
+  const status = await page.evaluate(() =>
+    (window as unknown as { desktop: DesktopAPI }).desktop.getVirtualCameraStatus(),
+  )
+  expect(status.supported).toBe(process.platform === 'win32' && process.arch === 'x64')
+  const setup = page.getByRole('button', { name: '安装虚拟摄像头', exact: true })
+  const start = page.getByRole('button', { name: '启动虚拟摄像头', exact: true })
+  if (!status.supported) {
+    await expect(setup).toHaveCount(0)
+    await expect(start).toHaveCount(0)
+    return
+  }
+  expect(status.componentUnavailable).toBe(false)
+  expect(status.device).toBe('播吧虚拟摄像头')
+  if (status.installed) {
+    await expect(start).toBeVisible()
+    await expect(setup).toHaveCount(0)
+  } else {
+    await expect(setup).toBeEnabled()
+    await expect(start).toHaveCount(0)
+  }
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const general = page.getByRole('tabpanel', { name: '通用' })
+  const recheck = general.getByRole('button', { name: '重新检测' })
+  await recheck.click()
+  await expect(recheck).toBeEnabled()
+  await expect(
+    general.getByRole('button', { name: status.installed ? '修复组件' : '安装组件' }),
+  ).toBeEnabled()
+  await page.keyboard.press('Escape')
+})
+
 test('edited address cannot start an old capture, restore returns to the original page', async () => {
   const input = page.getByRole('textbox', { name: '网页地址', exact: true })
   await input.fill(fixtureUrl)
@@ -95,7 +127,8 @@ test('edited address cannot start an old capture, restore returns to the origina
   await expect(start).toBeEnabled()
   await input.fill(fixtureUrl + '?second')
   await expect(start).toBeDisabled()
-  await expect(page.getByRole('button', { name: '启动虚拟摄像头', exact: true })).toBeDisabled()
+  const camera = page.getByRole('button', { name: '启动虚拟摄像头', exact: true })
+  if (await camera.isVisible()) await expect(camera).toBeDisabled()
   await page.getByRole('button', { name: '还原地址' }).click()
   await expect(start).toBeEnabled()
   await input.fill(fixtureUrl + '?second')
@@ -267,8 +300,9 @@ test('sends both webpage layouts through the real Windows virtual camera', async
   )
   test.skip(
     !status.supported || !status.installed,
-    'Requires the installed Windows OBS virtual-camera driver',
+    'Requires a registered Windows Boba virtual camera',
   )
+  expect(status.device).toBe('播吧虚拟摄像头')
   for (const [label, width, height] of [
     ['竖屏 9:16', 1440, 2560],
     ['横屏 16:9', 2560, 1440],
@@ -282,6 +316,7 @@ test('sends both webpage layouts through the real Windows virtual camera', async
     await expect(page.getByTestId('recording-status')).toHaveText('可以开始录制')
     await page.getByRole('button', { name: '启动虚拟摄像头', exact: true }).click()
     await expect(page.getByTestId('camera-status')).toHaveText('正在输出', { timeout: 10_000 })
+    await expect(page.getByText('在直播软件中选择「播吧虚拟摄像头」')).toBeVisible()
     await expect(page.getByRole('button', { name: label, exact: true })).toBeDisabled()
     await expect(page.getByRole('button', { name: '开始录制', exact: true })).toBeEnabled()
     // A static page must still supply fresh camera frames.
@@ -307,9 +342,9 @@ test('sends both webpage layouts through the real Windows virtual camera', async
         async ({ width, height }) => {
           const devices = await navigator.mediaDevices.enumerateDevices()
           const device = devices.find(
-            (entry) => entry.kind === 'videoinput' && entry.label.includes('OBS Virtual Camera'),
+            (entry) => entry.kind === 'videoinput' && entry.label.includes('播吧虚拟摄像头'),
           )
-          if (!device) throw new Error('OBS Virtual Camera was not enumerated')
+          if (!device) throw new Error('播吧虚拟摄像头 was not enumerated')
           const stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
             video: {
@@ -682,7 +717,8 @@ test('window shortcuts, independent 1080p track and persistent playback history'
   await page.getByRole('tab', { name: '声音', exact: true }).click()
   await page.getByRole('radio', { name: '不录声音' }).check()
   await page.getByRole('tab', { name: '画质与快捷键' }).click()
-  await page.getByRole('combobox', { name: '录制画质' }).selectOption('标准')
+  await page.getByRole('combobox', { name: '录制分辨率' }).selectOption('1080')
+  await page.getByRole('combobox', { name: '录制帧率' }).selectOption('30')
   await page.screenshot({ path: 'test-results/profile-settings.png', scale: 'css' })
   await page.keyboard.press('F6')
   await expect(status).toHaveText('可以开始录制')

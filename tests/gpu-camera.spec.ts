@@ -9,7 +9,10 @@ import { randomUUID } from 'node:crypto'
 import type { DesktopAPI } from '../shared/types'
 
 test('GPU NV12 textures update both layouts and sustain static 60 FPS output', async () => {
-  test.skip(process.platform !== 'win32', 'Direct3D 11 GPU camera is Windows-only')
+  test.skip(
+    process.platform !== 'win32' || process.arch !== 'x64',
+    'Direct3D 11 GPU camera requires Windows x64',
+  )
   test.setTimeout(60_000)
   const profile = await mkdtemp(join(tmpdir(), 'vomate-gpu-test-'))
   if (
@@ -57,7 +60,12 @@ test('GPU NV12 textures update both layouts and sustain static 60 FPS output', a
     const status = await page.evaluate(() =>
       (window as unknown as { desktop: DesktopAPI }).desktop.getVirtualCameraStatus(),
     )
-    test.skip(!status.installed, 'Requires the OBS camera driver')
+    expect(status).toMatchObject({
+      device: '播吧虚拟摄像头',
+      supported: true,
+      installed: true,
+      componentUnavailable: false,
+    })
     for (const [label, width, height] of [
       ['横屏 16:9', 2560, 1440],
       ['竖屏 9:16', 1440, 2560],
@@ -92,6 +100,21 @@ test('GPU NV12 textures update both layouts and sustain static 60 FPS output', a
       await page.getByRole('button', { name: '停止虚拟摄像头', exact: true }).click()
       await expect(page.getByRole('button', { name: '启动虚拟摄像头', exact: true })).toBeEnabled()
     }
+    // On the portrait preview, only the camera changes. Verify the native queue,
+    // including its cadence, rather than relying on the labels alone.
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('tab', { name: '画质与快捷键' }).click()
+    await page.getByLabel('虚拟摄像头分辨率', { exact: true }).selectOption('720')
+    await page.getByLabel('虚拟摄像头帧率', { exact: true }).selectOption('30')
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('record-format')).toHaveText('1440p · 60 FPS')
+    await page.getByRole('button', { name: '启动虚拟摄像头', exact: true }).click()
+    await expect(page.getByTestId('camera-status')).toHaveText('正在输出', { timeout: 10000 })
+    const low = JSON.parse(execFileSync(probe, [queue], { windowsHide: true, encoding: 'utf8' }))
+    expect(low).toMatchObject({ width: 720, height: 1280, interval: 333333 })
+    expect(low.fps).toBeGreaterThan(25)
+    expect(low.fps).toBeLessThan(34)
+    await page.getByRole('button', { name: '停止虚拟摄像头', exact: true }).click()
     expect(errors).toEqual([])
   } finally {
     if (app) {

@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path'
 import { RecordingStorage, type PendingRecording } from './recording-storage'
 import { observeLiveStatus } from './live-status'
 import { normalizeWebUrl } from '../shared/url'
-import { VirtualCameraOutput } from './virtual-camera'
+import { VirtualCameraOutput, type CameraProfile } from './virtual-camera'
 import {
   IPC_CHANNELS,
   RECORDING_LAYOUTS,
@@ -48,7 +48,10 @@ export class WebRecorder {
   )
   private readonly camera: VirtualCameraOutput
 
-  constructor(private readonly owner: BrowserWindow) {
+  constructor(
+    private readonly owner: BrowserWindow,
+    private readonly workbench = false,
+  ) {
     this.camera = new VirtualCameraOutput(owner)
     // The renderer loses MediaRecorder on reload/crash. Keep its durable prefix.
     const detached = () => {
@@ -64,6 +67,10 @@ export class WebRecorder {
 
   cameraStatus() {
     return this.camera.status()
+  }
+
+  installCamera() {
+    return this.camera.install()
   }
 
   cameraStats() {
@@ -87,9 +94,9 @@ export class WebRecorder {
     return { preview, target }
   }
 
-  startCamera(binding: PreviewBinding) {
+  startCamera(binding: PreviewBinding, output?: CameraProfile) {
     const { preview, target } = this.requirePreview(binding)
-    return this.camera.start(target.webContents, preview)
+    return this.camera.start(target.webContents, preview, output)
   }
 
   stopCamera() {
@@ -362,7 +369,11 @@ export class WebRecorder {
     const name =
       [site, RECORDING_LAYOUTS[layout].ratio.replace(':', 'x'), timestamp].join('-') + '.' + format
     const result = await dialog.showSaveDialog(this.owner, {
-      title: incomplete ? '导出已恢复的片段（可能无法播放）' : '保存网页录制',
+      title: incomplete
+        ? '导出已恢复的片段（可能无法播放）'
+        : this.workbench
+          ? '保存播吧录像'
+          : '保存网页录制',
       defaultPath: join(await this.getRecordingDirectory(), name),
       filters: [{ name: format.toUpperCase() + ' 视频', extensions: [format] }],
     })
@@ -388,7 +399,7 @@ export class WebRecorder {
       const site = this.preview
         ? new URL(this.preview.url).hostname.replace(/[^\w.-]/g, '_')
         : '录制'
-      const saved = await this.chooseDestination(id, site)
+      const saved = await this.chooseDestination(id, this.workbench ? '播吧' : site)
       if (saved) this.recording = null
       return saved
     })
@@ -447,6 +458,22 @@ export class WebRecorder {
       if (selected.canceled || !selected.filePaths[0]) return null
       return this.storage.relocate(id, selected.filePaths[0])
     })
+  }
+
+  // The integrated workbench keeps one recorder per owner, including between
+  // sessions. Release only its offscreen surface, keeping recovery state intact.
+  get outputActive(): boolean {
+    return this.hasRecording || this.camera.active || this.saving
+  }
+
+  releasePreview(): void {
+    if (this.outputActive) return
+    this.loadGeneration++
+    this.preview = null
+    this.loading = null
+    const target = this.target
+    this.target = null
+    if (target && !target.isDestroyed()) target.destroy()
   }
 
   dispose(): void {

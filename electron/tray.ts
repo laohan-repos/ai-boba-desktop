@@ -43,11 +43,11 @@ export function createTray(window: BrowserWindow, iconPath: string) {
       restore()
       window.webContents.send(IPC_CHANNELS.trayStop, target)
     }
-    tray.setToolTip('播吧  ' + title)
+    tray.setToolTip('播吧伴侣  ' + title)
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: title, enabled: false },
-        { label: '显示播吧', click: restore },
+        { label: '显示播吧伴侣', click: restore },
         { label: '停止录制', enabled: active, click: () => stop('record') },
         { label: '停止虚拟摄像头', enabled: state.camera, click: () => stop('camera') },
         { type: 'separator' },

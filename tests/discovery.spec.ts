@@ -278,11 +278,10 @@ test('fills discovered URLs without loading, preserves manual edits, and defers 
     await expect(page.getByRole('button', { name: '开始录制', exact: true })).toBeDisabled()
     await page.getByRole('button', { name: '重新加载网页' }).click()
     await expect(page.getByTestId('recording-status')).toHaveText('可以开始录制')
-    const cameraAvailable = await page
-      .getByRole('button', { name: '启动虚拟摄像头', exact: true })
-      .isEnabled()
+    const cameraButton = page.getByRole('button', { name: '启动虚拟摄像头', exact: true })
+    const cameraAvailable = (await cameraButton.isVisible()) && (await cameraButton.isEnabled())
     if (cameraAvailable) {
-      await page.getByRole('button', { name: '启动虚拟摄像头', exact: true }).click()
+      await cameraButton.click()
       await expect(page.getByTestId('camera-status')).toHaveText('正在输出')
       await announce(nextOrigin, nextPort)
       await expect(page.getByTestId('workbench-pending')).toBeVisible()

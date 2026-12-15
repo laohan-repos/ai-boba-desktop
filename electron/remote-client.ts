@@ -1,3 +1,4 @@
+import { validFormat, validRequest, type Format } from '../shared/output'
 import { createHmac } from 'node:crypto'
 import { isIPv4 } from 'node:net'
 import { connect, type TLSSocket } from 'node:tls'
@@ -12,6 +13,7 @@ import type {
 } from '../shared/remote'
 
 const actions = new Map<RemoteAction, keyof RemoteGrants>([
+  ['output.set', 'settings'],
   ['layout.set', 'layout'],
   ['record.start', 'record'],
   ['record.pause', 'record'],
@@ -33,7 +35,10 @@ function resumeKey(socket: TLSSocket) {
 
 type WireCommand = RemoteCommand & { type: 'command'; v: number; sequence: number }
 type ServerMessage =
-  WireCommand | { type: 'verify' | 'revoked' | 'ping' } | { type: 'paired'; session: string }
+  | { type: 'source'; v: number; session: string; profile: Format }
+  | WireCommand
+  | { type: 'verify' | 'revoked' | 'ping' }
+  | { type: 'paired'; session: string }
 
 export class RemoteClient {
   private status: RemoteStatus = { phase: 'off' }
@@ -80,8 +85,13 @@ export class RemoteClient {
       if (this.status.phase !== 'verify' || this.status.code !== request.code || !this.socket) {
         throw new Error('此次配对已失效，请重新连接')
       }
-      const { record, camera, layout } = request.grants
-      const grants = { record: record === true, camera: camera === true, layout: layout === true }
+      const { record, camera, layout, settings } = request.grants
+      const grants = {
+        record: record === true,
+        camera: camera === true,
+        layout: layout === true,
+        settings: settings === true,
+      }
       this.update({ ...this.status, phase: 'approved', grants })
       this.send({ type: 'confirm', ...grants })
     } else if (request.type === 'revoke') {
@@ -156,7 +166,7 @@ export class RemoteClient {
       if (!this.resume) return this.revoke('配对已中断，请核对地址、端口与工作台状态')
       this.expires ||= Date.now() + 60000
       if (Date.now() >= this.expires) return this.revoke('连接已过期，请重新配对')
-      this.update({ ...this.status, phase: 'offline', session: undefined })
+      this.update({ ...this.status, phase: 'offline', session: undefined, source: undefined })
       this.retry = setTimeout(() => this.open(host, port), 2000)
     })
   }
@@ -194,6 +204,18 @@ export class RemoteClient {
     }
     if (this.status.phase !== 'online') return socket.destroy()
     if (msg.type === 'ping') return
+    if (msg.type === 'source') {
+      if (
+        msg.v !== 1 ||
+        msg.session !== this.status.session ||
+        !this.status.grants?.settings ||
+        !validFormat(msg.profile)
+      )
+        return
+      const { resolution, fps } = msg.profile
+      this.update({ ...this.status, source: { resolution, fps } })
+      return
+    }
     if (
       msg.type !== 'command' ||
       msg.v !== 1 ||
@@ -211,13 +233,15 @@ export class RemoteClient {
     if (msg.sequence !== this.sequence + 1) return reject('指令顺序已过期，请刷新')
     this.sequence++
     const permission = actions.get(action)
-    if (!permission || !this.status.grants?.[permission]) return reject('接收端未授权此操作')
+    if (!permission || !this.status.grants?.[permission]) return reject('播吧伴侣未授权此操作')
     if (action === 'layout.set' && layout !== 'landscape' && layout !== 'portrait')
       return reject('画幅无效')
     if (this.running || revision !== this.revision || revision < 0)
-      return reject('接收端状态已变更，请重新确认')
+      return reject('播吧伴侣状态已变更，请重新确认')
+    const settings = action === 'output.set' ? msg.settings : undefined
+    if (action === 'output.set' && !validRequest(settings)) return reject('输出参数无效')
     this.running = id
-    this.onCommand({ id, revision, session, action, layout })
+    this.onCommand({ id, revision, session, action, layout, settings })
   }
 
   snapshot(state: RemoteSnapshot) {
@@ -249,14 +273,23 @@ export class RemoteClient {
         publishedFps,
         updatedFps,
         replacementRate,
+        recordReason: state.recordReason,
+        cameraReady: state.cameraReady,
+        cameraReason: state.cameraReason,
+        output: this.status.grants?.settings ? state.output : undefined,
       },
     })
   }
 
-  reply({ id, session, message }: RemoteResult) {
+  reply({ id, session, message, output, preview, blocked }: RemoteResult) {
     if (this.status.phase !== 'online' || this.status.session !== session || this.running !== id)
       return
-    const result = { id, session, message }
+    const result = {
+      id,
+      session,
+      message,
+      ...(this.status.grants?.settings ? { output, preview, blocked } : {}),
+    }
     this.running = undefined
     this.replies.set(id, result)
     if (this.replies.size > 64) this.replies.delete(this.replies.keys().next().value!)

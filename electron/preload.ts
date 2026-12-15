@@ -39,7 +39,9 @@ const api: DesktopAPI = {
   discardRecording: (id) => ipcRenderer.invoke(IPC_CHANNELS.discardRecording, id),
   revealRecording: (id) => ipcRenderer.invoke(IPC_CHANNELS.revealRecording, id),
   getVirtualCameraStatus: () => ipcRenderer.invoke(IPC_CHANNELS.virtualCameraStatus),
-  startVirtualCamera: (binding) => ipcRenderer.invoke(IPC_CHANNELS.virtualCameraStart, binding),
+  installVirtualCamera: () => ipcRenderer.invoke(IPC_CHANNELS.virtualCameraInstall),
+  startVirtualCamera: (binding, output) =>
+    ipcRenderer.invoke(IPC_CHANNELS.virtualCameraStart, binding, output),
   stopVirtualCamera: () => ipcRenderer.invoke(IPC_CHANNELS.virtualCameraStop),
   getWorkbenchDiscoveryStatus: () => ipcRenderer.invoke(IPC_CHANNELS.workbenchDiscoveryStatus),
   rediscoverWorkbench: () => ipcRenderer.invoke(IPC_CHANNELS.workbenchRediscover),

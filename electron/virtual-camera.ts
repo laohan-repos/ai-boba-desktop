@@ -7,16 +7,27 @@ import {
   type WebContents,
 } from 'electron'
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { access } from 'node:fs/promises'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { IPC_CHANNELS, type VirtualCameraStatus } from '../shared/types'
+
+const runHelper = promisify(execFile)
+const cameraSupported = process.platform === 'win32' && process.arch === 'x64'
+
+export interface CameraProfile {
+  resolution: 720 | 1080 | 1440
+  fps: 30 | 60
+}
 
 export class VirtualCameraOutput {
   private child: ChildProcessWithoutNullStreams | null = null
   private starting = false
   private installed = false
+  private componentUnavailable = false
+  private installing = false
   private running = false
   private size: { width: number; height: number } | null = null
+  private output: { width: number; height: number; frameRate: number } | null = null
   private message = ''
   private blocker: number | null = null
   private telemetry = new Telemetry()
@@ -45,15 +56,25 @@ export class VirtualCameraOutput {
       : join(app.getAppPath(), 'native', 'bin', 'vomate-camera.exe')
   }
 
+  // Only an unpackaged build can use a test queue. An invalid name must never
+  // silently redirect a test publisher to the user's live camera.
+  private get testQueue(): string | undefined {
+    const queue = app.isPackaged ? undefined : process.env.VOMATE_CAMERA_TEST_QUEUE
+    if (queue && !/^Vomate\.Camera\.Test\.[a-zA-Z0-9-]{1,64}$/.test(queue))
+      throw new Error('虚拟摄像头测试队列名称无效。')
+    return queue
+  }
+
   private snapshot(): VirtualCameraStatus {
     return {
-      supported: process.platform === 'win32',
+      supported: cameraSupported,
       installed: this.installed,
+      componentUnavailable: this.componentUnavailable,
       running: this.running,
-      device: 'OBS Virtual Camera',
+      device: '播吧虚拟摄像头',
       acceleration: this.running ? 'gpu' : undefined,
       adapter: this.adapter,
-      ...this.size,
+      ...(this.output ?? this.size),
       message: this.message || undefined,
     }
   }
@@ -89,35 +110,70 @@ export class VirtualCameraOutput {
   }
 
   async status(): Promise<VirtualCameraStatus> {
-    if (process.platform !== 'win32') {
-      this.message = '虚拟摄像头目前支持 Windows。'
+    if (!cameraSupported) {
+      this.message = '播吧虚拟摄像头仅支持 Windows x64。'
       return this.snapshot()
     }
+    if (this.running) return this.snapshot()
     try {
-      await access(this.executable)
-      const output = await new Promise<string>((resolve, reject) => {
-        execFile(
-          this.executable,
-          ['--check'],
-          { windowsHide: true, timeout: 5000, maxBuffer: 4096 },
-          (error, stdout) => (error ? reject(error) : resolve(stdout)),
-        )
-      })
-      this.installed = JSON.parse(output).installed === true
-      if (!this.installed) this.message = '请安装 OBS Studio 的虚拟摄像头驱动，再点击重新检测。'
-      else if (!this.active) this.message = ''
+      const { stdout } = await runHelper(
+        this.executable,
+        [this.testQueue ? '--check-test' : '--check'],
+        {
+          windowsHide: true,
+          timeout: 5000,
+          maxBuffer: 4096,
+        },
+      )
+      const { installed } = JSON.parse(stdout)
+      if (typeof installed !== 'boolean') throw new Error('Invalid camera status')
+      this.installed = installed
+      this.componentUnavailable = false
+      this.message = ''
     } catch {
       this.installed = false
-      this.message = '虚拟摄像头组件不可用，请先运行 npm run build:camera。'
+      this.componentUnavailable = true
+      this.message = '摄像头组件异常，请重新安装当前应用。'
     }
     return this.snapshot()
+  }
+
+  async install(): Promise<VirtualCameraStatus> {
+    if (!cameraSupported || this.testQueue)
+      throw new Error('当前环境不支持安装虚拟摄像头。')
+    if (this.active || this.installing) throw new Error('虚拟摄像头正在使用中。')
+    this.installing = true
+    try {
+      // Register only the bundled camera for this user, with no renderer-supplied arguments.
+      let failed = false
+      try {
+        await runHelper(this.executable, ['--install'], {
+          windowsHide: true,
+          timeout: 15000,
+          maxBuffer: 4096,
+        })
+      } catch {
+        failed = true
+      }
+      const status = await this.status()
+      if (!status.componentUnavailable && (failed || !status.installed)) {
+        this.message = status.installed
+          ? '修复失败，请关闭直播软件后重试。'
+          : '安装失败，请关闭直播软件后重试。'
+      }
+      return this.snapshot()
+    } finally {
+      this.installing = false
+    }
   }
 
   async start(
     source: WebContents,
     size: { width: number; height: number },
-    previousPid?: number,
+    profile?: CameraProfile,
+    retry = false,
   ): Promise<VirtualCameraStatus> {
+    if (this.installing) throw new Error('请等待虚拟摄像头安装完成。')
     if (this.active) throw new Error('虚拟摄像头已在启动或运行。')
     const generation = ++this.generation
     this.starting = true
@@ -125,16 +181,26 @@ export class VirtualCameraOutput {
     try {
       const status = await this.status()
       if (generation !== this.generation) throw new Error('虚拟摄像头启动已取消。')
-      if (!status.supported || !status.installed) throw new Error(status.message)
+      if (!status.supported || !status.installed)
+        throw new Error(status.message || '请先安装播吧虚拟摄像头。')
       if (source.isDestroyed()) throw new Error('请先加载网页。')
       this.size = { width: size.width, height: size.height }
       const args = ['--gpu', String(size.width), String(size.height), String(process.pid)]
-      // Tests use an isolated queue so they cannot interrupt an active live output.
-      const testQueue = app.isPackaged ? undefined : process.env.VOMATE_CAMERA_TEST_QUEUE
-      if (testQueue?.startsWith('Vomate.Camera.Test.')) args.push(testQueue)
+      const testQueue = this.testQueue
+      if (testQueue) args.push(testQueue)
+      // Texture dimensions stay native, even if the camera is scaled down.
+      if (profile) {
+        const { resolution, fps } = profile
+        if (![720, 1080, 1440].includes(resolution) || ![30, 60].includes(fps))
+          throw new Error('无效的摄像头输出规格。')
+        const long = (resolution * 16) / 9
+        this.output = size.width > size.height
+          ? { width: long, height: resolution, frameRate: fps }
+          : { width: resolution, height: long, frameRate: fps }
+        args.push('--output', String(resolution), String(fps))
+      }
       const child = spawn(this.executable, args, {
         windowsHide: true,
-        env: { ...process.env, VOMATE_CAMERA_PREVIOUS_PID: String(previousPid ?? 0) },
         stdio: ['pipe', 'pipe', 'pipe'],
       })
       this.child = child
@@ -207,14 +273,14 @@ export class VirtualCameraOutput {
           this.cleanup()
           if (generation === this.generation && (timedOut || code !== 0)) {
             // The native synchronization call can also time out before the JS watchdog fires.
-            if (wasRunning && !previousPid && child.pid && !source.isDestroyed()) {
-              void this.start(source, size, child.pid).catch(() => undefined)
+            if (wasRunning && !retry && !source.isDestroyed()) {
+              void this.start(source, size, profile, true).catch(() => undefined)
               return
             }
             this.message = timedOut
               ? '摄像头连续超时，请手动重新启动。'
               : stderr.includes('already in use')
-                ? 'OBS Virtual Camera 正被其他程序输出，请先停止其他虚拟摄像头输出后重试。'
+                ? '已有应用正在使用播吧虚拟摄像头，请先停止该输出。'
                 : stderr.trim() || 'GPU 虚拟摄像头进程已退出，请重新启动。'
           }
           this.notify()
@@ -261,6 +327,7 @@ export class VirtualCameraOutput {
     this.running = false
     this.starting = false
     this.size = null
+    this.output = null
     this.adapter = undefined
     if (this.blocker !== null && powerSaveBlocker.isStarted(this.blocker))
       powerSaveBlocker.stop(this.blocker)

@@ -4,7 +4,6 @@ export const WORKBENCH_SERVICE_TYPE = 'vomate-web'
 export const WORKBENCH_APP = 'vomate-workbench'
 export const WORKBENCH_VERSION = '1'
 export const WORKBENCH_IDENTITY_PATH = '/.well-known/vomate-workbench'
-export const DEFAULT_WORKBENCH_ORIGIN = 'http://192.168.2.102:51730'
 
 export function workbenchUrls(
   origin: string,
@@ -110,7 +109,7 @@ export function summarizeLiveStatus(
           ? '无需视频'
           : '未知'
   const tips = [`WebSocket 端口 ${status.wsPort}`]
-  if (!connected) tips.push('检查 Mac 端的服务和端口')
+  if (!connected) tips.push('检查工作台的服务和端口')
   if (status.mismatch) tips.push('请检查工作台的横竖屏设置')
   if (missing.length)
     tips.push('请检查 ' + missing.map((key) => names[key]).join('、') + ' 源是否正在推送')

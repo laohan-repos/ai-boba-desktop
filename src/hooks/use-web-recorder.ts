@@ -4,9 +4,17 @@ import { useRecorderOptions, getShortcut } from './use-recorder-options'
 import { appendBlob, recordingVideo } from '@/lib/recording-profile'
 import type { RecoverableRecording } from '../../shared/storage'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { openRecordingAudio, stopTracks, type RecordingAudioCapture } from '@/lib/recording-audio'
+import {
+  needsInputAudio,
+  needsSystemAudio,
+  openRecordingAudio,
+  stopTracks,
+  type RecordingAudioCapture,
+} from '@/lib/recording-audio'
 import { normalizeWebUrl } from '../../shared/url'
-import { DEFAULT_WORKBENCH_ORIGIN, workbenchUrls } from '../../shared/workbench'
+import { useLiveStatus } from './use-live-status'
+import { fallback, effective, type OutputState } from '../../shared/output'
+import { workbenchUrls } from '../../shared/workbench'
 import {
   RECORDING_AUDIO_CHANNELS,
   RECORDING_LAYOUTS,
@@ -32,7 +40,7 @@ export type RecorderPhase =
   | 'saving'
   | 'unsaved'
 
-const DEFAULT_WEB_URLS = workbenchUrls(DEFAULT_WORKBENCH_ORIGIN)
+const DEFAULT_WEB_URLS = { landscape: '', portrait: '' }
 const AUDIO_SETTINGS_KEY = 'vomate-recording-audio-settings'
 const DEFAULT_AUDIO_SETTINGS: RecordingAudioSettings = {
   source: 'none',
@@ -74,7 +82,10 @@ function readAudioSettings(): RecordingAudioSettings {
     )
     const source = stored?.source ?? localStorage.getItem('vomate-recording-audio-source')
     return {
-      source: source === 'system' || source === 'input' ? source : DEFAULT_AUDIO_SETTINGS.source,
+      source:
+        source === 'system' || source === 'input' || source === 'both'
+          ? source
+          : DEFAULT_AUDIO_SETTINGS.source,
       inputId:
         typeof stored?.inputId === 'string' ? stored.inputId : DEFAULT_AUDIO_SETTINGS.inputId,
       channel:
@@ -92,7 +103,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function useWebRecorder() {
-  const { options, configure } = useRecorderOptions()
+  const { options, configure, source: linkedProfile, setSource } = useRecorderOptions()
   const [sessionId, setSessionId] = useState<string | null>(null)
   const [audioTrack, setAudioTrack] = useState<MediaStreamTrack | null>(null)
   const [recoveries, setRecoveries] = useState<RecoverableRecording[]>([])
@@ -130,6 +141,7 @@ export function useWebRecorder() {
   const videoRecorder = useRef<MediaRecorder | null>(null)
   const currentStream = useRef<MediaStream | null>(null)
   const recordingAudio = useRef<RecordingAudioCapture | null>(null)
+  const openingAudio = useRef<AbortController | null>(null)
   const recordingId = useRef<string | null>(null)
   const writes = useRef<Promise<void>>(Promise.resolve())
   const writeError = useRef<string | null>(null)
@@ -159,7 +171,22 @@ export function useWebRecorder() {
       dirty = true
     }
   }
-  const audioBlocked = audioSource === 'system' && !systemAudioSupported
+  function audioAvailable(source: RecordingAudioSource) {
+    return (
+      ['none', 'input', 'system', 'both'].includes(source) &&
+      (!needsSystemAudio(source) || systemAudioSupported) &&
+      (!needsInputAudio(source) || Boolean(navigator.mediaDevices?.getUserMedia))
+    )
+  }
+  const live = useLiveStatus(preview)
+  const audioBlocked = !audioAvailable(audioSource)
+  const outputState: OutputState = {
+    profiles: { ...options.routes, workbench: linkedProfile ?? fallback },
+    effective: effective(options.routes, linkedProfile ?? fallback),
+    audio: audioSource,
+    linked: Boolean(linkedProfile),
+    locked: { recording: locked, camera: Boolean(camera?.running) || cameraBusy },
+  }
   const hasAutomaticUrls = !manualUrls.landscape || !manualUrls.portrait
   const workbenchPending = Boolean(
     discoveredOrigin && endpoint !== appliedWorkbenchOrigin && settingsLocked && hasAutomaticUrls,
@@ -330,6 +357,7 @@ export function useWebRecorder() {
       cameraUnsubscribe?.()
       workbenchUnsubscribe?.()
       if (videoRecorder.current?.state !== 'inactive') videoRecorder.current?.stop()
+      openingAudio.current?.abort()
       recordingAudio.current?.stop()
       recordingAudio.current = null
       stopTracks(currentStream.current)
@@ -349,9 +377,12 @@ export function useWebRecorder() {
     setUrls((current) => ({ ...current, [layout]: value }))
   }
 
+  function canSetAudioSource(source: RecordingAudioSource) {
+    return Boolean(window.desktop) && !locked && !working.current && audioAvailable(source)
+  }
+
   function updateAudioSettings(change: Partial<RecordingAudioSettings>) {
-    if (!window.desktop || locked || working.current) return
-    if (change.source === 'system' && !systemAudioSupported) return
+    if (!canSetAudioSource(change.source ?? audioSource)) return false
     const next = { ...audioSettings, ...change }
     setAudioSettings(next)
     try {
@@ -359,6 +390,7 @@ export function useWebRecorder() {
     } catch {
       // These audio settings still apply to recordings in this window.
     }
+    return true
   }
 
   async function rediscoverWorkbench() {
@@ -484,7 +516,7 @@ export function useWebRecorder() {
     if (!api || !source?.active || phase !== 'ready' || working.current || !preview) return false
     if (dirty || audioBlocked) {
       setError(
-        dirty ? '地址尚未加载，请加载或还原。' : '电脑声音不可用，请重新检测或明确选择其他音源。',
+        dirty ? '地址尚未加载，请加载或还原。' : '所选音源不可用，请重新检测或选择其他音源。',
       )
       return false
     }
@@ -508,10 +540,12 @@ export function useWebRecorder() {
         )
       }
       if (audioSource !== 'none') {
+        openingAudio.current = new AbortController()
         audioCapture = await openRecordingAudio(
           audioSource,
           audioSettings.inputId,
           audioSettings.channel,
+          openingAudio.current.signal,
         )
         if (!alive.current || video.readyState !== 'live') {
           throw new Error('网页预览已结束，请重新加载。')
@@ -534,7 +568,9 @@ export function useWebRecorder() {
       if (!alive.current || video.readyState !== 'live') {
         throw new Error('网页预览已结束，请重新加载。')
       }
-      if (audioCapture?.sourceTrack.readyState === 'ended' || audio?.readyState === 'ended') {
+      const audioTracks = new Set(audioCapture?.sourceTracks)
+      if (audio) audioTracks.add(audio)
+      if ([...audioTracks].some((track) => track.readyState === 'ended')) {
         throw new Error('声音来源已断开，请检查设备后重新录制。')
       }
       recordingId.current = id
@@ -572,8 +608,9 @@ export function useWebRecorder() {
         rememberStop(notice)
         stop()
       }
-      audioCapture?.sourceTrack.addEventListener('ended', onAudioEnded, { once: true })
-      audio?.addEventListener('ended', onAudioEnded, { once: true })
+      for (const track of audioTracks) {
+        track.addEventListener('ended', onAudioEnded, { once: true })
+      }
       recorder.onstop = () => {
         videoRecorder.current = null
         output?.stop()
@@ -607,6 +644,7 @@ export function useWebRecorder() {
       }
       return false
     } finally {
+      openingAudio.current = null
       working.current = false
     }
   }
@@ -656,11 +694,19 @@ export function useWebRecorder() {
     }
   }
 
-  async function refreshCamera() {
+  async function manageCamera(action: 'install' | 'check') {
+    if (!window.desktop || cameraBusy || !camera?.supported || camera.running) return
+    setCameraBusy(true)
     try {
-      if (window.desktop) setCamera(await window.desktop.getVirtualCameraStatus())
+      setCamera(
+        await (action === 'install'
+          ? window.desktop.installVirtualCamera()
+          : window.desktop.getVirtualCameraStatus()),
+      )
     } catch (error) {
       setError(errorMessage(error))
+    } finally {
+      setCameraBusy(false)
     }
   }
 
@@ -673,11 +719,14 @@ export function useWebRecorder() {
       setCamera(
         await (camera?.running
           ? window.desktop.stopVirtualCamera()
-          : window.desktop.startVirtualCamera({
-              previewId: preview!.previewId,
-              requestedUrl: normalizeWebUrl(url),
-              layout,
-            })),
+          : window.desktop.startVirtualCamera(
+              {
+                previewId: preview!.previewId,
+                requestedUrl: normalizeWebUrl(url),
+                layout,
+              },
+              options.camera,
+            )),
       )
       return true
     } catch (error) {
@@ -727,6 +776,9 @@ export function useWebRecorder() {
   }, [phase, camera?.running, options.minimize])
   return {
     ...performanceStats,
+    live,
+    outputState,
+    setSource,
     sessionId,
     options,
     configure,
@@ -752,6 +804,7 @@ export function useWebRecorder() {
     saved,
     format,
     audioSource,
+    canSetAudioSource,
     setAudioSource: (source: RecordingAudioSource) => updateAudioSettings({ source }),
     audioInputId: audioSettings.inputId,
     setAudioInputId: (inputId: string) => updateAudioSettings({ inputId }),
@@ -767,7 +820,7 @@ export function useWebRecorder() {
     manualUrl: manualUrls[layout],
     rediscoverWorkbench,
     useDiscoveredAddress,
-    refreshCamera,
+    manageCamera,
     toggleCamera,
     load,
     start,

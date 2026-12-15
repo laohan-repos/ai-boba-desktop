@@ -1,7 +1,7 @@
 import { RecordingLibrary } from '@/components/recording-library'
 import { RemotePanel } from '@/components/remote-panel'
 import { AudioMeter } from '@/components/audio-meter'
-import { useLiveStatus } from '@/hooks/use-live-status'
+import { ScenePicker } from '@/components/output-settings'
 import { time, fileSize } from '@/lib/format'
 import { Activity, Download, Volume2, VolumeX, RotateCcw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -45,11 +45,69 @@ const recordingAudioLabels = {
   none: '无音轨',
   system: '电脑声音',
   input: '输入设备',
+  both: '电脑声音 + 麦克风',
 } as const
+
+function CameraControls({ r }: { r: ReturnType<typeof useWebRecorder> }) {
+  const { camera, cameraBusy } = r
+  if (!camera?.supported) return null
+  const needsSetup = !camera.running && !camera.installed
+  const canStart = r.preview && !r.dirty && r.stream?.active
+  const label = camera.running
+    ? '停止虚拟摄像头'
+    : camera.componentUnavailable
+      ? '重新检测'
+      : needsSetup
+        ? '安装虚拟摄像头'
+        : '启动虚拟摄像头'
+
+  return (
+    <div className="flex min-w-0 items-center gap-3 border-l pl-5">
+      <div
+        className="min-w-0 text-right text-xs leading-5 text-muted-foreground"
+        aria-live="polite"
+      >
+        {camera.running ? (
+          <>
+            <span
+              className="inline-flex items-center gap-1.5 text-primary"
+              data-testid="camera-status"
+            >
+              <span className="size-1.5 rounded-full bg-emerald-500" />
+              正在输出
+            </span>
+            <p>在直播软件中选择「{camera.device}」</p>
+          </>
+        ) : needsSetup ? (
+          <p>{camera.message || '仅直播输出需要，录制可直接使用'}</p>
+        ) : (
+          <p>{canStart ? camera.device : '请先加载网页'}</p>
+        )}
+      </div>
+      <Button
+        variant={camera.running ? 'secondary' : 'outline'}
+        disabled={cameraBusy || (!camera.running && !needsSetup && !canStart)}
+        onClick={() => {
+          if (needsSetup) void r.manageCamera(camera.componentUnavailable ? 'check' : 'install')
+          else void r.toggleCamera()
+        }}
+      >
+        {cameraBusy ? (
+          <Loader2 className="animate-spin" />
+        ) : camera.running ? (
+          <Square />
+        ) : (
+          <Camera />
+        )}
+        {cameraBusy ? '正在处理…' : label}
+      </Button>
+    </div>
+  )
+}
 
 export default function App() {
   const r = useWebRecorder()
-  const live = useLiveStatus(r.preview)
+  const live = r.live
   const fullscreenButton = useRef<HTMLButtonElement>(null)
   const video = useRef<HTMLVideoElement>(null)
   const previewStage = useRef<HTMLDivElement>(null)
@@ -120,9 +178,11 @@ export default function App() {
   const fps = (n?: number | null) => (n == null ? '—' : n.toFixed(1))
   const status = r.dirty
     ? '新地址尚未加载'
-    : r.audioBlocked && r.phase === 'ready'
-      ? '请确认录制音源'
-      : phaseLabels[r.phase]
+    : r.phase === 'ready' && live.videoReady === false
+      ? '请先确认画面 · ' + live.video
+      : r.audioBlocked && r.phase === 'ready'
+        ? '请确认录制音源'
+        : phaseLabels[r.phase]
   return (
     <div className="flex h-dvh min-h-[600px] flex-col">
       <header className="flex h-16 shrink-0 items-center justify-between border-b bg-card px-6">
@@ -134,7 +194,7 @@ export default function App() {
             height={40}
             className="size-10 object-contain"
           />
-          <h1 className="text-lg font-bold tracking-widest">播吧</h1>
+          <h1 className="text-lg font-bold tracking-widest">播吧伴侣</h1>
           <span className="ml-2 border-l pl-4 text-sm text-muted-foreground">录制与直播</span>
         </div>
         <div className="flex items-center gap-5 text-xs">
@@ -200,7 +260,7 @@ export default function App() {
               data-testid="workbench-discovery-status"
               className="mb-3 break-words text-xs leading-5 text-muted-foreground"
             >
-              {r.workbench?.message || '正在发现 Mac 工作台…'}
+              {r.workbench?.message || '正在发现播吧工作台…'}
             </p>
             <form
               onSubmit={(e) => {
@@ -217,7 +277,7 @@ export default function App() {
                 value={r.url}
                 onChange={(e) => r.setUrl(e.target.value)}
                 disabled={r.settingsLocked || !r.desktop}
-                placeholder="https://example.com"
+                placeholder="自动发现工作台或输入网页地址"
                 spellCheck={false}
                 autoComplete="off"
                 className="text-xs"
@@ -279,6 +339,9 @@ export default function App() {
               })}
             </div>
           </section>
+          <section className="rounded-xl border bg-card p-4">
+            <ScenePicker r={r} compact />
+          </section>
           <RemotePanel recorder={r} />
           <section className="rounded-xl border bg-card p-4 text-xs">
             <div className="flex items-center justify-between">
@@ -307,7 +370,7 @@ export default function App() {
               role="alert"
               className="max-h-20 overflow-auto rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-sm"
             >
-              {r.error || fullscreenError || '无法确认电脑声音。请在设置中重试或选择其他音源。'}
+              {r.error || fullscreenError || '所选音源不可用。请在设置中重试或选择其他音源。'}
             </div>
           )}
           <section
@@ -397,7 +460,7 @@ export default function App() {
             </div>
             <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-t px-4 text-xs text-muted-foreground">
               <span className="shrink-0">
-                {size.width} × {size.height} · 目标 {VIDEO_FRAME_RATE} FPS
+                预览 {size.width} × {size.height} · 目标 {VIDEO_FRAME_RATE} FPS
               </span>
               <span className="truncate" title={live.detail}>
                 {live.detail}
@@ -410,16 +473,19 @@ export default function App() {
               CPU {cpu == null ? '—' : cpu.toFixed(1) + '%'} · 内存{' '}
               {mem == null ? '—' : fileSize(mem * 1024)}
             </span>
-            {r.camera?.running ? (
-              <span title="每秒接收 / 有效更新 / 发布，5 秒滑动平均">
-                输入 {fps(r.stats?.inputFps)} · 更新 {fps(r.stats?.updatedFps)} · 发布{' '}
-                {fps(r.stats?.publishedFps)} FPS · 替换{' '}
-                {r.stats?.replacementRate == null
-                  ? '—'
-                  : (r.stats.replacementRate * 100).toFixed(1) + '%'}
-              </span>
-            ) : (
-              <span className="truncate">摄像头未输出</span>
+            {r.camera?.running && (
+              <>
+                <span className="truncate" data-testid="camera-gpu" title={r.camera.adapter}>
+                  GPU 加速 {r.camera.adapter}
+                </span>
+                <span className="shrink-0" title="每秒接收 / 有效更新 / 发布，5 秒滑动平均">
+                  输入 {fps(r.stats?.inputFps)} · 更新 {fps(r.stats?.updatedFps)} · 发布{' '}
+                  {fps(r.stats?.publishedFps)} FPS · 替换{' '}
+                  {r.stats?.replacementRate == null
+                    ? '—'
+                    : (r.stats.replacementRate * 100).toFixed(1) + '%'}
+                </span>
+              </>
             )}
             <Button variant="ghost" size="xs" onClick={r.exportMetrics} disabled={!r.metrics}>
               <Download />
@@ -498,63 +564,7 @@ export default function App() {
               </Button>
             )}
           </div>
-          <div className="flex min-w-0 items-center gap-3 border-l pl-5">
-            <div className="min-w-0 text-right text-[11px] text-muted-foreground">
-              {r.camera?.running ? (
-                <>
-                  <span className="text-primary" data-testid="camera-status">
-                    正在输出
-                  </span>
-                  <p
-                    data-testid="camera-gpu"
-                    title={r.camera.adapter}
-                    className="max-w-48 truncate"
-                  >
-                    GPU 加速 {r.camera.adapter}
-                  </p>
-                </>
-              ) : (
-                <p className="max-w-48 truncate" title={r.camera?.message}>
-                  {r.camera?.installed
-                    ? 'OBS Virtual Camera'
-                    : r.camera?.message || '检测摄像头驱动…'}
-                </p>
-              )}
-              {r.camera?.supported && !r.camera.installed && (
-                <p>
-                  <a
-                    href="https://obsproject.com/download"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="mr-2 text-primary underline"
-                  >
-                    下载 OBS
-                  </a>
-                  <button className="text-primary underline" onClick={() => void r.refreshCamera()}>
-                    重新检测
-                  </button>
-                </p>
-              )}
-            </div>
-            <Button
-              variant={r.camera?.running ? 'secondary' : 'outline'}
-              disabled={
-                !r.desktop ||
-                r.cameraBusy ||
-                (!r.camera?.running && (!r.camera?.installed || !r.preview || r.dirty))
-              }
-              onClick={() => void r.toggleCamera()}
-            >
-              {r.cameraBusy ? (
-                <Loader2 className="animate-spin" />
-              ) : r.camera?.running ? (
-                <Square />
-              ) : (
-                <Camera />
-              )}
-              {r.cameraBusy ? '正在处理…' : r.camera?.running ? '停止虚拟摄像头' : '启动虚拟摄像头'}
-            </Button>
-          </div>
+          <CameraControls r={r} />
         </div>
       </footer>
     </div>

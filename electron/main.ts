@@ -14,10 +14,12 @@ import { fileURLToPath } from 'node:url'
 import { IPC_CHANNELS, type AppInfo } from '../shared/types'
 import { WebRecorder } from './recorder'
 import { WorkbenchDiscovery } from './workbench-discovery'
-import { DEFAULT_WORKBENCH_ORIGIN } from '../shared/workbench'
+
+// Keep the package name and existing user data directory across the display rename.
+app.setName('播吧伴侣')
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
-const devServerUrl = process.env.ELECTRON_RENDERER_URL
+const devServerUrl = app.isPackaged ? undefined : process.env.ELECTRON_RENDERER_URL
 const iconPath = devServerUrl
   ? join(app.getAppPath(), 'public', 'vomate-logo.png')
   : join(directory, '../renderer/vomate-logo.png')
@@ -35,7 +37,6 @@ const externalHosts = new Set([
   'tailwindcss.com',
   'www.radix-ui.com',
   'lucide.dev',
-  'obsproject.com',
 ])
 
 function isTrustedSender(url: string): boolean {
@@ -73,14 +74,12 @@ function registerIPC(): void {
   })
   ipcMain.handle(IPC_CHANNELS.metrics, (event) => {
     const camera = authorize(event).cameraStats()
-    const processes = app
-      .getAppMetrics()
-      .map(({ pid, type, cpu, memory }) => ({
-        pid,
-        type,
-        cpu: cpu.percentCPUUsage,
-        memoryKiB: memory.workingSetSize,
-      }))
+    const processes = app.getAppMetrics().map(({ pid, type, cpu, memory }) => ({
+      pid,
+      type,
+      cpu: cpu.percentCPUUsage,
+      memoryKiB: memory.workingSetSize,
+    }))
     return { camera, processes }
   })
   ipcMain.handle(IPC_CHANNELS.getRecordingSpace, (event) => authorize(event).getRecordingSpace())
@@ -139,8 +138,9 @@ function registerIPC(): void {
   ipcMain.handle(IPC_CHANNELS.discardRecording, (event, id) => authorize(event).discard(id))
   ipcMain.handle(IPC_CHANNELS.revealRecording, (event, id) => authorize(event).reveal(id))
   ipcMain.handle(IPC_CHANNELS.virtualCameraStatus, (event) => authorize(event).cameraStatus())
-  ipcMain.handle(IPC_CHANNELS.virtualCameraStart, (event, binding) =>
-    authorize(event).startCamera(binding),
+  ipcMain.handle(IPC_CHANNELS.virtualCameraInstall, (event) => authorize(event).installCamera())
+  ipcMain.handle(IPC_CHANNELS.virtualCameraStart, (event, binding, output) =>
+    authorize(event).startCamera(binding, output),
   )
   ipcMain.handle(IPC_CHANNELS.virtualCameraStop, (event) => authorize(event).stopCamera())
   ipcMain.handle(IPC_CHANNELS.workbenchDiscoveryStatus, (event) => {
@@ -159,7 +159,7 @@ function createWindow(): void {
     height: 880,
     minWidth: 1000,
     minHeight: 720,
-    title: 'Vomate · 网页录屏',
+    title: app.getName(),
     icon: iconPath,
     backgroundColor: '#f4f7f6',
     show: false,
@@ -285,7 +285,6 @@ app.whenReady().then(() => {
   if (!app.isPackaged) app.dock?.setIcon(iconPath)
   workbenchDiscovery = new WorkbenchDiscovery({
     cacheFile: join(app.getPath('userData'), 'workbench.json'),
-    knownOrigins: [DEFAULT_WORKBENCH_ORIGIN],
     onStatus: (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(IPC_CHANNELS.workbenchDiscoveryChanged, status)

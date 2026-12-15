@@ -1,3 +1,4 @@
+import { TextureQueue, Telemetry } from './frames'
 import {
   app,
   powerSaveBlocker,
@@ -18,8 +19,18 @@ export class VirtualCameraOutput {
   private size: { width: number; height: number } | null = null
   private message = ''
   private blocker: number | null = null
-  private pending: { sequence: number; texture: OffscreenSharedTexture } | null = null
-  private sequence = 0
+  private telemetry = new Telemetry()
+  private watchdog?: ReturnType<typeof setInterval>
+  private generation = 0
+  private frames = new TextureQueue<OffscreenSharedTexture>((frame, seq) => {
+    const descriptor = Buffer.alloc(16)
+    frame.textureInfo.handle.ntHandle!.copy(descriptor, 0)
+    descriptor.writeUInt32LE(seq, 8)
+    this.child!.stdin.write(descriptor)
+  })
+  stats() {
+    return this.running ? this.telemetry.snapshot() : null
+  }
   private adapter: string | undefined
 
   constructor(private readonly owner: BrowserWindow) {}
@@ -49,7 +60,7 @@ export class VirtualCameraOutput {
 
   submitTexture(texture: OffscreenSharedTexture): void {
     const child = this.child
-    if (!child || this.pending || child.stdin.destroyed || child.stdin.writableEnded) {
+    if (!child || child.stdin.destroyed || child.stdin.writableEnded) {
       texture.release()
       return
     }
@@ -68,13 +79,8 @@ export class VirtualCameraOutput {
       texture.release()
       return
     }
-    const sequence = (this.sequence = (this.sequence + 1) >>> 0)
-    const descriptor = Buffer.alloc(16)
-    handle.copy(descriptor, 0)
-    descriptor.writeUInt32LE(sequence, 8)
-    // Keep the handle and capture buffer alive until the GPU readback is acknowledged.
-    this.pending = { sequence, texture }
-    child.stdin.write(descriptor)
+    this.telemetry.input++
+    if (this.frames.submit(texture)) this.telemetry.replaced++
   }
 
   private notify(): void {
@@ -110,12 +116,15 @@ export class VirtualCameraOutput {
   async start(
     source: WebContents,
     size: { width: number; height: number },
+    previousPid?: number,
   ): Promise<VirtualCameraStatus> {
     if (this.active) throw new Error('虚拟摄像头已在启动或运行。')
+    const generation = ++this.generation
     this.starting = true
     this.message = ''
     try {
       const status = await this.status()
+      if (generation !== this.generation) throw new Error('虚拟摄像头启动已取消。')
       if (!status.supported || !status.installed) throw new Error(status.message)
       if (source.isDestroyed()) throw new Error('请先加载网页。')
       this.size = { width: size.width, height: size.height }
@@ -125,21 +134,25 @@ export class VirtualCameraOutput {
       if (testQueue?.startsWith('Vomate.Camera.Test.')) args.push(testQueue)
       const child = spawn(this.executable, args, {
         windowsHide: true,
+        env: { ...process.env, VOMATE_CAMERA_PREVIOUS_PID: String(previousPid ?? 0) },
         stdio: ['pipe', 'pipe', 'pipe'],
       })
       this.child = child
+      this.telemetry = new Telemetry()
       this.blocker = powerSaveBlocker.start('prevent-app-suspension')
       await new Promise<void>((resolve, reject) => {
+        let timedOut = false
         let stderr = ''
         let stdout = ''
         const timeout = setTimeout(() => {
           reject(new Error('虚拟摄像头启动超时，请重新加载网页后重试。'))
-          void this.stop()
+          if (this.child === child) this.message = '虚拟摄像头启动超时，请重试。'
         }, 8000)
         child.stderr.on('data', (data: Buffer) => {
           stderr = (stderr + data.toString('utf8')).slice(-4096)
         })
         child.stdout.on('data', (data: Buffer) => {
+          if (this.child !== child || this.generation !== generation) return
           stdout += data.toString('utf8')
           const lines = stdout.split('\n')
           stdout = lines.pop()!.slice(-4096)
@@ -151,14 +164,29 @@ export class VirtualCameraOutput {
               source.stopPainting()
               source.startPainting()
             }
-            if (line.startsWith('FRAME ') && Number(line.slice(6)) === this.pending?.sequence) {
-              this.pending!.texture.release()
-              this.pending = null
+            if (line.startsWith('FRAME ')) {
+              const [, seq, gpu] = line.split(' ')
+              const ms = this.frames.ack(Number(seq))
+              if (ms !== undefined) this.telemetry.ack(ms, Number(gpu))
+            }
+            if (line.startsWith('STATS ')) {
+              const [, published, updated] = line.split(' ')
+              this.telemetry.published = Number(published)
+              this.telemetry.updated = Number(updated)
             }
             if (line.startsWith('GPU ')) this.adapter = line.slice(4)
             if (line === 'STREAMING') {
               clearTimeout(timeout)
               this.running = true
+              this.watchdog = setInterval(() => {
+                const sent = this.frames.pendingSince
+                if (this.child !== child || sent === undefined || performance.now() - sent < 2000)
+                  return
+                clearInterval(this.watchdog)
+                // Keep the pending texture until the blocked GPU process has actually exited.
+                timedOut = true
+                child.kill()
+              }, 250)
               this.starting = false
               this.notify()
               resolve()
@@ -175,27 +203,39 @@ export class VirtualCameraOutput {
         child.once('exit', (code) => {
           clearTimeout(timeout)
           if (this.child !== child) return
+          const wasRunning = this.running
           this.cleanup()
-          if (code !== 0)
-            this.message = stderr.includes('already in use')
-              ? 'OBS Virtual Camera 正被其他程序输出，请先停止其他虚拟摄像头输出后重试。'
-              : stderr.trim() || 'GPU 虚拟摄像头进程已退出，请重新启动。'
+          if (generation === this.generation && (timedOut || code !== 0)) {
+            // The native synchronization call can also time out before the JS watchdog fires.
+            if (wasRunning && !previousPid && child.pid && !source.isDestroyed()) {
+              void this.start(source, size, child.pid).catch(() => undefined)
+              return
+            }
+            this.message = timedOut
+              ? '摄像头连续超时，请手动重新启动。'
+              : stderr.includes('already in use')
+                ? 'OBS Virtual Camera 正被其他程序输出，请先停止其他虚拟摄像头输出后重试。'
+                : stderr.trim() || 'GPU 虚拟摄像头进程已退出，请重新启动。'
+          }
           this.notify()
-          reject(new Error(stderr.trim() || '虚拟摄像头已停止。'))
+          reject(new Error(this.message || '虚拟摄像头已停止。'))
         })
       })
       return this.snapshot()
     } catch (error) {
+      if (generation !== this.generation) throw error
       await this.stop()
       this.message = error instanceof Error ? error.message : String(error)
       this.notify()
       throw error
     } finally {
-      this.starting = false
+      if (generation === this.generation) this.starting = false
     }
   }
 
   async stop(): Promise<VirtualCameraStatus> {
+    ++this.generation
+    clearInterval(this.watchdog)
     const child = this.child
     if (child?.pid && child.exitCode === null && child.signalCode === null) {
       await new Promise<void>((resolve) => {
@@ -215,8 +255,8 @@ export class VirtualCameraOutput {
   }
 
   private cleanup(): void {
-    this.pending?.texture.release()
-    this.pending = null
+    clearInterval(this.watchdog)
+    this.frames.clear()
     this.child = null
     this.running = false
     this.starting = false

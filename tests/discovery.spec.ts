@@ -216,10 +216,10 @@ test('fills discovered URLs without loading, preserves manual edits, and defers 
   try {
     app = await electron.launch({ args: ['.', '--user-data-dir=' + profile], env })
     const page = await app.firstWindow()
-    await expect(page.getByRole('heading', { name: '把网页，录成视频。' })).toBeVisible()
+    const input = page.getByRole('textbox', { name: '网页地址', exact: true })
+    await expect(input).toBeVisible()
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
-    const input = page.getByRole('textbox', { name: '网页地址', exact: true })
     async function announce(base: string, servicePort: number) {
       await app!.evaluate(
         ({ BrowserWindow }, { channel, status }) => {
@@ -275,6 +275,9 @@ test('fills discovered URLs without loading, preserves manual edits, and defers 
     expect(capturedUrl).toBe(nextOrigin + '/?mode=course')
     expect((await readFile(destination)).subarray(4, 8).toString()).toBe('ftyp')
 
+    await expect(page.getByRole('button', { name: '开始录制', exact: true })).toBeDisabled()
+    await page.getByRole('button', { name: '重新加载网页' }).click()
+    await expect(page.getByTestId('recording-status')).toHaveText('可以开始录制')
     const cameraAvailable = await page
       .getByRole('button', { name: '启动虚拟摄像头', exact: true })
       .isEnabled()
@@ -292,6 +295,10 @@ test('fills discovered URLs without loading, preserves manual edits, and defers 
     await expect(page.getByTestId('recording-status')).toHaveText('可以开始录制')
     await page.getByRole('button', { name: '使用发现地址', exact: true }).click()
     await expect(input).toHaveValue((cameraAvailable ? nextOrigin : origin) + '/?mode=portrait')
+    await page.getByRole('button', { name: '设置', exact: true }).click()
+    await page.getByRole('checkbox', { name: '发现工作台后自动加载网页' }).check()
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('recording-status')).toHaveText('可以开始录制')
     await page.screenshot({ path: 'test-results/workbench-discovery.png' })
     expect(errors).toEqual([])
   } finally {

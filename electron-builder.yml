@@ -1,5 +1,6 @@
 appId: com.vomate.desktop
 productName: Vomate Desktop
+icon: public/vomate-logo.png
 directories:
   output: release
 files:
@@ -15,7 +16,7 @@ win:
         - '*.exe'
   target:
     - nsis
-  signAndEditExecutable: false
+  signExecutable: false
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
@@ -24,6 +25,9 @@ mac:
   target:
     - dmg
   category: public.app-category.developer-tools
+  extendInfo:
+    NSAudioCaptureUsageDescription: 允许将电脑正在播放的声音录进视频。
+    NSMicrophoneUsageDescription: 允许识别和录制你选择的麦克风或音频输入设备。
 linux:
   target:
     - AppImage

@@ -5,7 +5,9 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <cstring>
+#include <cwchar>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -71,7 +73,7 @@ class VideoQueue {
     uint32_t sequence = 0;
     size_t frameBytes;
 public:
-    VideoQueue(int width, int height, const wchar_t* name) : frameBytes(size_t(width) * height * 3 / 2) {
+    VideoQueue(int width, int height, const wchar_t* name, DWORD parentId) : frameBytes(size_t(width) * height * 3 / 2) {
         uint32_t capacity = 96;
         for (int i = 0; i < 3; ++i) {
             offsets[i] = capacity;
@@ -82,13 +84,34 @@ public:
         if (!mapping.value) throw std::runtime_error("Cannot create virtual camera queue");
         memory = static_cast<BYTE*>(MapViewOfFile(mapping.value, FILE_MAP_ALL_ACCESS, 0, 0, capacity));
         if (!memory) throw std::runtime_error("Cannot map virtual camera queue");
-        if (creationError == ERROR_ALREADY_EXISTS &&
+        // A forced GPU restart skips the destructor. A consumer may keep this mapping alive.
+        // We already hold the writer mutex. Reuse only this parent's verified, exited helper.
+        bool resume = false;
+        if (creationError == ERROR_ALREADY_EXISTS && Read<int32_t>(48) == QueueMarker) {
+            wchar_t previous[16]{};
+            DWORD length = GetEnvironmentVariableW(L"VOMATE_CAMERA_PREVIOUS_PID", previous, 16);
+            DWORD pid = length && length < 16 ? std::wcstoul(previous, nullptr, 10) : 0;
+            if (pid && Read<DWORD>(52) == parentId && Read<DWORD>(56) == pid &&
+                Read<int>(28) == width && Read<int>(32) == height) {
+                Handle prior(OpenProcess(SYNCHRONIZE, FALSE, pid));
+                resume = prior.value ? WaitForSingleObject(prior.value, 0) == WAIT_OBJECT_0
+                                     : GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+        }
+        if (creationError == ERROR_ALREADY_EXISTS && !resume &&
             (Read<int32_t>(8) != 3 || Read<int32_t>(48) != QueueMarker)) {
             UnmapViewOfFile(memory);
             memory = nullptr;
             throw std::runtime_error("OBS Virtual Camera is already in use; stop the other output first");
         }
+        if (resume) {
+            sequence = Read<uint32_t>(4);
+            Write<DWORD>(56, GetCurrentProcessId());
+            return;
+        }
         memset(memory, 0, 80);
+        Write<DWORD>(52, parentId);
+        Write<DWORD>(56, GetCurrentProcessId());
         Write<int32_t>(48, QueueMarker);
         Write<int32_t>(8, 1);
         for (int i = 0; i < 3; ++i) Write<uint32_t>(12 + i * 4, offsets[i]);
@@ -237,66 +260,86 @@ static void Run(int width, int height, DWORD parentId, const wchar_t* queueName)
     if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED)
         throw std::runtime_error("OBS Virtual Camera is already in use; stop the other output first");
     try {
-        VideoQueue queue(width, height, queueName);
+        VideoQueue queue(width, height, queueName, parentId);
         GpuReader gpu(parentId);
         std::vector<BYTE> frame(size_t(width) * height * 3 / 2);
         std::atomic<bool> ended{ false };
-        std::mutex pendingLock;
-        FrameMessage pending{};
-        bool hasPending = false;
+        // Only the reader waits for D3D. The publisher never reads a buffer being filled.
+        std::vector<BYTE> back(frame.size());
+        std::mutex frameLock, outputLock;
+        bool ready = false, fresh = false;
+        std::exception_ptr failure;
         Handle changed(CreateEventW(nullptr, FALSE, FALSE, nullptr));
         if (!changed.value) throw std::runtime_error("Cannot create frame signal");
+        std::cout << "READY" << std::endl;
         std::thread reader([&]() {
-            while (!ended) {
-                FrameMessage message{};
-                DWORD total = 0;
-                while (total < sizeof(message)) {
-                    DWORD count = 0;
-                    if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), reinterpret_cast<BYTE*>(&message) + total,
-                        sizeof(message) - total, &count, nullptr) || !count) {
-                        ended = true;
-                        SetEvent(changed.value);
-                        return;
+            try {
+                bool first = true;
+                while (!ended) {
+                    FrameMessage message{};
+                    DWORD total = 0;
+                    while (total < sizeof(message)) {
+                        DWORD count = 0;
+                        if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE), reinterpret_cast<BYTE*>(&message) + total,
+                            sizeof(message) - total, &count, nullptr) || !count) {
+                            ended = true;
+                            SetEvent(changed.value);
+                            return;
+                        }
+                        total += count;
                     }
-                    total += count;
+                    auto begin = Clock::now();
+                    gpu.Read(message, back, width, height);
+                    double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                    {
+                        std::lock_guard<std::mutex> output(outputLock);
+                        std::cout << "FRAME " << message.sequence << " " << elapsed << std::endl;
+                        if (first) std::cout << "GPU " << gpu.Adapter() << std::endl;
+                    }
+                    {
+                        std::lock_guard<std::mutex> guard(frameLock);
+                        frame.swap(back);
+                        ready = fresh = true;
+                    }
+                    if (first) SetEvent(changed.value);
+                    first = false;
                 }
-                { std::lock_guard<std::mutex> guard(pendingLock); pending = message; hasPending = true; }
+            } catch (...) {
+                failure = std::current_exception();
+                ended = true;
                 SetEvent(changed.value);
             }
         });
-        std::cout << "READY" << std::endl;
-        auto next = Clock::now();
         const auto interval = std::chrono::nanoseconds(1000000000 / FrameRate);
-        bool streaming = false;
+        auto next = Clock::now(), report = next;
+        uint64_t published = 0, updated = 0;
         try {
             while (!ended) {
-                FrameMessage message{};
-                bool received;
-                {
-                    std::lock_guard<std::mutex> guard(pendingLock);
-                    received = hasPending;
-                    if (received) { message = pending; hasPending = false; }
-                }
-                if (received) {
-                    gpu.Read(message, frame, width, height);
-                    std::cout << "FRAME " << message.sequence << std::endl;
-                    if (!streaming) {
-                        streaming = true;
-                        if (production) SaveLastFormat(width, height);
-                        std::cout << "GPU " << gpu.Adapter() << std::endl;
-                        queue.Publish(frame);
-                        std::cout << "STREAMING" << std::endl;
-                        next = Clock::now() + interval;
-                    }
-                }
                 auto now = Clock::now();
-                if (streaming && now >= next) {
-                    queue.Publish(frame);
+                if (now >= next) {
+                    {
+                        std::lock_guard<std::mutex> guard(frameLock);
+                        if (ready) {
+                            queue.Publish(frame);
+                            ++published;
+                            if (fresh) ++updated;
+                            fresh = false;
+                        }
+                    }
+                    if (published == 1) {
+                        if (production) SaveLastFormat(width, height);
+                        std::lock_guard<std::mutex> output(outputLock);
+                        std::cout << "STREAMING" << std::endl;
+                    }
+                    if (published && now >= report) {
+                        std::lock_guard<std::mutex> output(outputLock);
+                        std::cout << "STATS " << published << " " << updated << std::endl;
+                        report = now + std::chrono::milliseconds(250);
+                    }
                     next += interval;
-                    // Drop overdue ticks instead of busy-looping to catch up.
                     if (next <= now) next = now + interval;
                 }
-                auto wait = streaming ? std::chrono::duration_cast<std::chrono::milliseconds>(next - Clock::now()).count() : 1000;
+                auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(next - Clock::now()).count();
                 WaitForSingleObject(changed.value, static_cast<DWORD>(wait > 0 ? wait : 1));
             }
         } catch (...) {
@@ -306,6 +349,7 @@ static void Run(int width, int height, DWORD parentId, const wchar_t* queueName)
             throw;
         }
         reader.join();
+        if (failure) std::rethrow_exception(failure);
     } catch (...) { ReleaseMutex(ownership.value); throw; }
     ReleaseMutex(ownership.value);
 }

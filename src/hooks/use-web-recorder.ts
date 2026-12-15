@@ -1,10 +1,19 @@
+import { useEffectEvent } from 'react'
+import { usePerformance } from './use-performance'
+import { useRecorderOptions, getShortcut } from './use-recorder-options'
+import { appendBlob, recordingVideo } from '@/lib/recording-profile'
+import type { RecoverableRecording } from '../../shared/storage'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { openRecordingAudio, stopTracks, type RecordingAudioCapture } from '@/lib/recording-audio'
 import { normalizeWebUrl } from '../../shared/url'
 import { DEFAULT_WORKBENCH_ORIGIN, workbenchUrls } from '../../shared/workbench'
 import {
+  RECORDING_AUDIO_CHANNELS,
   RECORDING_LAYOUTS,
   VIDEO_FRAME_RATE,
   type PreviewInfo,
+  type RecordingAudioChannel,
+  type RecordingAudioSource,
   type RecordingLayout,
   type SavedRecording,
   type VideoFormat,
@@ -24,18 +33,57 @@ export type RecorderPhase =
   | 'unsaved'
 
 const DEFAULT_WEB_URLS = workbenchUrls(DEFAULT_WORKBENCH_ORIGIN)
+const AUDIO_SETTINGS_KEY = 'vomate-recording-audio-settings'
+const DEFAULT_AUDIO_SETTINGS: RecordingAudioSettings = {
+  source: 'none',
+  inputId: '',
+  channel: 'original',
+}
 
-function selectCodec() {
-  const types = [
-    { mime: 'video/mp4;codecs=avc1.42001E', format: 'mp4' },
-    { mime: 'video/mp4', format: 'mp4' },
-    { mime: 'video/webm;codecs=vp9', format: 'webm' },
-    { mime: 'video/webm;codecs=vp8', format: 'webm' },
-    { mime: 'video/webm', format: 'webm' },
-  ] as const
+interface RecordingAudioSettings {
+  source: RecordingAudioSource
+  inputId: string
+  channel: RecordingAudioChannel
+}
+
+const SILENT_CODECS = [
+  { mime: 'video/mp4;codecs=avc1.42001E', format: 'mp4' },
+  { mime: 'video/mp4', format: 'mp4' },
+  { mime: 'video/webm;codecs=vp9', format: 'webm' },
+  { mime: 'video/webm;codecs=vp8', format: 'webm' },
+  { mime: 'video/webm', format: 'webm' },
+] as const
+const AUDIO_CODECS = [
+  { mime: 'video/mp4;codecs="avc1.42001E,mp4a.40.2"', format: 'mp4' },
+  { mime: 'video/mp4;codecs="avc1,mp4a.40.2"', format: 'mp4' },
+  { mime: 'video/webm;codecs="vp9,opus"', format: 'webm' },
+  { mime: 'video/webm;codecs="vp8,opus"', format: 'webm' },
+] as const
+
+function selectCodec(audioSource: RecordingAudioSource) {
+  const types = audioSource === 'none' ? SILENT_CODECS : AUDIO_CODECS
   return types.find(
     ({ mime }) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime),
   )
+}
+
+function readAudioSettings(): RecordingAudioSettings {
+  try {
+    const stored: Partial<RecordingAudioSettings> | null = JSON.parse(
+      localStorage.getItem(AUDIO_SETTINGS_KEY) ?? 'null',
+    )
+    const source = stored?.source ?? localStorage.getItem('vomate-recording-audio-source')
+    return {
+      source: source === 'system' || source === 'input' ? source : DEFAULT_AUDIO_SETTINGS.source,
+      inputId:
+        typeof stored?.inputId === 'string' ? stored.inputId : DEFAULT_AUDIO_SETTINGS.inputId,
+      channel:
+        RECORDING_AUDIO_CHANNELS.find((channel) => channel === stored?.channel) ??
+        DEFAULT_AUDIO_SETTINGS.channel,
+    }
+  } catch {
+    return DEFAULT_AUDIO_SETTINGS
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -44,6 +92,11 @@ function errorMessage(error: unknown): string {
 }
 
 export function useWebRecorder() {
+  const { options, configure } = useRecorderOptions()
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [audioTrack, setAudioTrack] = useState<MediaStreamTrack | null>(null)
+  const [recoveries, setRecoveries] = useState<RecoverableRecording[]>([])
+  const lastAuto = useRef('')
   const [urls, setUrls] = useState(DEFAULT_WEB_URLS)
   const [layout, setLayout] = useState<RecordingLayout>('landscape')
   const [manualUrls, setManualUrls] = useState<Record<RecordingLayout, boolean>>({
@@ -61,33 +114,62 @@ export function useWebRecorder() {
   const [saved, setSaved] = useState<SavedRecording[]>([])
   const [camera, setCamera] = useState<VirtualCameraStatus | null>(null)
   const [cameraBusy, setCameraBusy] = useState(false)
+  const [audioSettings, setAudioSettings] = useState(readAudioSettings)
+  const [capability, setCapability] = useState<'checking' | 'error' | 'supported' | 'unsupported'>(
+    'checking',
+  )
+  const systemAudioSupported = capability === 'supported'
+  const checkAudio = useCallback(async () => {
+    try {
+      const info = await window.desktop?.getAppInfo()
+      setCapability(info?.systemAudioSupported ? 'supported' : 'unsupported')
+    } catch {
+      setCapability('error')
+    }
+  }, [])
   const videoRecorder = useRef<MediaRecorder | null>(null)
   const currentStream = useRef<MediaStream | null>(null)
+  const recordingAudio = useRef<RecordingAudioCapture | null>(null)
   const recordingId = useRef<string | null>(null)
   const writes = useRef<Promise<void>>(Promise.resolve())
   const writeError = useRef<string | null>(null)
+  const encoderError = useRef<string | null>(null)
+  const stopNotice = useRef('')
+  const rememberStop = useCallback((message: string) => {
+    stopNotice.current = message
+    setError(message)
+  }, [])
   const recordedTime = useRef(0)
   const lastTick = useRef(0)
   const working = useRef(false)
   const alive = useRef(true)
-  const codec = selectCodec()
+  const audioSource = audioSettings.source
+  const codec = selectCodec(audioSource)
   const format: VideoFormat = codec?.format ?? 'webm'
   const locked = !['idle', 'ready'].includes(phase)
   const settingsLocked = locked || Boolean(camera?.running) || cameraBusy
   const discoveredOrigin = workbench?.state === 'found' ? workbench.workbench?.origin : undefined
+  const discovered = discoveredOrigin ? workbenchUrls(discoveredOrigin, workbench?.workbench) : null
+  const endpoint = discovered?.landscape
+  let dirty = false
+  if (preview) {
+    try {
+      dirty = preview.requestedUrl !== normalizeWebUrl(url) || preview.layout !== layout
+    } catch {
+      dirty = true
+    }
+  }
+  const audioBlocked = audioSource === 'system' && !systemAudioSupported
   const hasAutomaticUrls = !manualUrls.landscape || !manualUrls.portrait
   const workbenchPending = Boolean(
-    discoveredOrigin &&
-    discoveredOrigin !== appliedWorkbenchOrigin &&
-    settingsLocked &&
-    hasAutomaticUrls,
+    discoveredOrigin && endpoint !== appliedWorkbenchOrigin && settingsLocked && hasAutomaticUrls,
   )
 
   // Reconcile a verified endpoint only when capture settings are unlocked.
-  // Updating the input values never reloads the already captured page.
-  if (discoveredOrigin && discoveredOrigin !== appliedWorkbenchOrigin && !settingsLocked) {
-    const discoveredUrls = workbenchUrls(discoveredOrigin)
-    setAppliedWorkbenchOrigin(discoveredOrigin)
+  // Auto-loading remains a separate opt-in step.
+  if (discovered && endpoint && endpoint !== appliedWorkbenchOrigin && !settingsLocked) {
+    const discoveredUrls = discovered
+    setAppliedWorkbenchOrigin(endpoint)
     setUrls((current) => ({
       landscape: manualUrls.landscape ? current.landscape : discoveredUrls.landscape,
       portrait: manualUrls.portrait ? current.portrait : discoveredUrls.portrait,
@@ -103,38 +185,105 @@ export function useWebRecorder() {
     recorder.stop()
   }, [])
 
-  const save = useCallback(async () => {
-    const id = recordingId.current
-    if (!id || !window.desktop) return
-    setPhase('saving')
+  const performanceStats = usePerformance(
+    phase,
+    layout,
+    options.profile,
+    camera?.adapter,
+    stop,
+    rememberStop,
+  )
+  const refreshLibrary = useCallback(async () => {
+    const api = window.desktop
+    if (!api) return
     try {
-      await writes.current
-      if (writeError.current) throw new Error(writeError.current)
-      const result = await window.desktop.saveRecording(id, recordedTime.current / 1000)
-      if (!alive.current) return
-      if (!result) {
-        setPhase('unsaved')
-        return
-      }
-      recordingId.current = null
-      setSaved((current) => [result, ...current].slice(0, 10))
-      setPhase(currentStream.current?.active ? 'ready' : 'idle')
-      setError('')
-    } catch (error) {
-      if (alive.current) {
-        setError(errorMessage(error))
-        setPhase('unsaved')
-      }
+      // A corrupted history file must not suppress the independent recovery list.
+      await Promise.all([
+        api.listRecoverableRecordings().then((rows) => {
+          if (alive.current) setRecoveries(rows)
+        }),
+        api.listRecordings().then((rows) => {
+          if (alive.current) setSaved(rows)
+        }),
+      ])
+    } catch (e) {
+      setError(errorMessage(e))
     }
   }, [])
+  const archive = useCallback(
+    async (id: string, action: 'export' | 'discard' | 'remove' | 'open' | 'relocate') => {
+      const api = window.desktop
+      if (!api) return
+      try {
+        if (action === 'discard') {
+          if (!window.confirm('永久丢弃此恢复文件？此操作无法撤销。')) return
+          await api.discardRecording(id)
+        } else if (action === 'export') {
+          const result = await api.exportRecovery(id)
+          if (result) setError('已导出 ' + result.name + '。请回放检查完整性。')
+        } else if (action === 'remove') {
+          await api.removeRecording(id)
+        } else if (action === 'open') {
+          await api.openRecording(id)
+        } else await api.relocateRecording(id)
+        await refreshLibrary()
+      } catch (e) {
+        setError(errorMessage(e))
+      }
+    },
+    [refreshLibrary],
+  )
+  const save = useCallback(
+    async (notice = '') => {
+      const id = recordingId.current
+      if (!id || !window.desktop || working.current) return
+      working.current = true
+      setPhase('saving')
+      try {
+        await writes.current
+        const message = writeError.current || encoderError.current
+        if (message) {
+          await window.desktop.sealRecording(id)
+          recordingId.current = null
+          setSessionId(null)
+          setPhase(currentStream.current?.active ? 'ready' : 'idle')
+          setError(message + '。请在“待恢复录像”中检查已写入的片段。')
+          await refreshLibrary()
+          return
+        }
+        const result = await window.desktop.saveRecording(id, recordedTime.current / 1000)
+        if (!alive.current) return
+        if (!result) {
+          setPhase('unsaved')
+          return
+        }
+        recordingId.current = null
+        setSessionId(null)
+        setSaved((current) => [result, ...current.filter((item) => item.id !== result.id)])
+        setPhase(currentStream.current?.active ? 'ready' : 'idle')
+        setError(notice || stopNotice.current)
+      } catch (error) {
+        if (alive.current) {
+          setError(errorMessage(error))
+          setPhase('unsaved')
+        }
+      } finally {
+        working.current = false
+      }
+    },
+    [refreshLibrary],
+  )
 
   useEffect(() => {
     alive.current = true
     const unsubscribe = window.desktop?.onPreviewError((message) => {
-      setError(message)
+      rememberStop(message)
       stop()
+      setPreview(null)
+      stopTracks(currentStream.current)
+      currentStream.current = null
+      setStream(null)
       if (!recordingId.current) {
-        setPreview(null)
         setPhase('idle')
       }
     })
@@ -170,15 +319,22 @@ export function useWebRecorder() {
       .catch((error: unknown) => {
         if (alive.current) setError(errorMessage(error))
       })
+    const initial = window.setTimeout(() => {
+      void checkAudio()
+      void refreshLibrary()
+    }, 0)
     return () => {
+      clearTimeout(initial)
       alive.current = false
       unsubscribe?.()
       cameraUnsubscribe?.()
       workbenchUnsubscribe?.()
       if (videoRecorder.current?.state !== 'inactive') videoRecorder.current?.stop()
-      currentStream.current?.getTracks().forEach((track) => track.stop())
+      recordingAudio.current?.stop()
+      recordingAudio.current = null
+      stopTracks(currentStream.current)
     }
-  }, [stop])
+  }, [stop, checkAudio, refreshLibrary, rememberStop])
 
   useEffect(() => {
     if (phase !== 'recording') return
@@ -191,6 +347,18 @@ export function useWebRecorder() {
   function setUrl(value: string) {
     setManualUrls((current) => ({ ...current, [layout]: true }))
     setUrls((current) => ({ ...current, [layout]: value }))
+  }
+
+  function updateAudioSettings(change: Partial<RecordingAudioSettings>) {
+    if (!window.desktop || locked || working.current) return
+    if (change.source === 'system' && !systemAudioSupported) return
+    const next = { ...audioSettings, ...change }
+    setAudioSettings(next)
+    try {
+      localStorage.setItem(AUDIO_SETTINGS_KEY, JSON.stringify(next))
+    } catch {
+      // These audio settings still apply to recordings in this window.
+    }
   }
 
   async function rediscoverWorkbench() {
@@ -211,27 +379,27 @@ export function useWebRecorder() {
   }
 
   function useDiscoveredAddress() {
-    if (settingsLocked || !discoveredOrigin) return
+    if (settingsLocked || !discovered || !endpoint) return
     setManualUrls((current) => ({ ...current, [layout]: false }))
-    setUrls((current) => ({ ...current, [layout]: workbenchUrls(discoveredOrigin)[layout] }))
-    setAppliedWorkbenchOrigin(discoveredOrigin)
+    setUrls((current) => ({ ...current, [layout]: discovered[layout] }))
+    setAppliedWorkbenchOrigin(endpoint)
   }
 
   async function load(nextLayout = layout) {
     const api = window.desktop
-    if (!api || working.current || settingsLocked) return
+    if (!api || working.current || settingsLocked) return false
     let normalized: string
     try {
       normalized = normalizeWebUrl(urls[nextLayout])
     } catch (error) {
       setError(errorMessage(error))
-      return
+      return false
     }
     working.current = true
     setError('')
     setPhase('loading')
     setPreview(null)
-    currentStream.current?.getTracks().forEach((track) => track.stop())
+    stopTracks(currentStream.current)
     currentStream.current = null
     setStream(null)
     let capture: MediaStream | null = null
@@ -253,8 +421,8 @@ export function useWebRecorder() {
       const info = results[0].value
       capture = results[1].value
       if (!alive.current) {
-        capture.getTracks().forEach((track) => track.stop())
-        return
+        stopTracks(capture)
+        return false
       }
       // Some capturers adapt quality while hidden; request the exact preset and verify it before recording.
       await capture.getVideoTracks()[0].applyConstraints({
@@ -265,7 +433,7 @@ export function useWebRecorder() {
       currentStream.current = capture
       capture.getVideoTracks()[0].addEventListener('ended', () => {
         if (currentStream.current !== capture || !alive.current) return
-        setError('网页预览已结束，请重新加载。')
+        rememberStop('网页预览已结束，请重新加载。')
         stop()
         if (!recordingId.current) {
           setPreview(null)
@@ -274,63 +442,122 @@ export function useWebRecorder() {
       })
       setStream(capture)
       setPreview(info)
-      setUrls((current) => ({ ...current, [nextLayout]: info.url }))
+      setUrls((current) => ({ ...current, [nextLayout]: info.requestedUrl }))
       setLayout(nextLayout)
       setPhase('ready')
+      return true
     } catch (error) {
-      capture?.getTracks().forEach((track) => track.stop())
+      stopTracks(capture)
       setError(errorMessage(error))
       setPhase('idle')
+      return false
     } finally {
       working.current = false
     }
   }
 
-  function changeLayout(next: RecordingLayout) {
-    if (settingsLocked || next === layout) return
+  async function changeLayout(next: RecordingLayout) {
+    if (settingsLocked || next === layout) return false
     setLayout(next)
-    if (preview) void load(next)
+    if (preview) return load(next)
+    return true
   }
+  const autoLoad = useEffectEvent(() => {
+    if (!options.auto || manualUrls[layout] || settingsLocked || !discovered || working.current)
+      return
+    if (url !== discovered[layout] || lastAuto.current === url) return
+    lastAuto.current = url
+    if (!preview || dirty) void load()
+  })
+  useEffect(() => {
+    if (!options.auto) {
+      lastAuto.current = ''
+      return
+    }
+    const timer = setTimeout(() => autoLoad(), 300)
+    return () => clearTimeout(timer)
+  }, [options.auto, endpoint, layout, manualUrls, settingsLocked, url])
 
   async function start() {
     const api = window.desktop
     const source = currentStream.current
-    if (!api || !source?.active || phase !== 'ready' || working.current) return
+    if (!api || !source?.active || phase !== 'ready' || working.current || !preview) return false
+    if (dirty || audioBlocked) {
+      setError(
+        dirty ? '地址尚未加载，请加载或还原。' : '电脑声音不可用，请重新检测或明确选择其他音源。',
+      )
+      return false
+    }
     if (!codec) {
       setError('当前运行环境不支持视频编码。')
-      return
+      return false
     }
     working.current = true
     setError('')
     setPhase('starting')
     let id: string | null = null
+    let audioCapture: RecordingAudioCapture | null = null
+    let output: MediaStreamTrack | undefined
     try {
       const size = RECORDING_LAYOUTS[layout]
-      const settings = source.getVideoTracks()[0].getSettings()
+      const video = source.getVideoTracks()[0]
+      const settings = video.getSettings()
       if (settings.width !== size.width || settings.height !== size.height) {
         throw new Error(
           `网页实际输出为 ${settings.width}×${settings.height}，请重新加载网页后再录制。`,
         )
       }
-      const recorder = new MediaRecorder(source, {
+      if (audioSource !== 'none') {
+        audioCapture = await openRecordingAudio(
+          audioSource,
+          audioSettings.inputId,
+          audioSettings.channel,
+        )
+        if (!alive.current || video.readyState !== 'live') {
+          throw new Error('网页预览已结束，请重新加载。')
+        }
+        recordingAudio.current = audioCapture
+      }
+      const audio = audioCapture?.track
+      output = await recordingVideo(video, layout, options.profile)
+      const recordingStream = new MediaStream(audio ? [output, audio] : [output])
+      const recorder = new MediaRecorder(recordingStream, {
         mimeType: codec.mime,
-        videoBitsPerSecond: 8_000_000,
+        videoBitsPerSecond: options.profile.mbps * 1_000_000,
+        audioBitsPerSecond: audio ? 128_000 : undefined,
       })
-      id = await api.beginRecording(codec.format)
+      id = await api.beginRecording(codec.format, {
+        previewId: preview.previewId,
+        requestedUrl: normalizeWebUrl(url),
+        layout,
+      })
+      if (!alive.current || video.readyState !== 'live') {
+        throw new Error('网页预览已结束，请重新加载。')
+      }
+      if (audioCapture?.sourceTrack.readyState === 'ended' || audio?.readyState === 'ended') {
+        throw new Error('声音来源已断开，请检查设备后重新录制。')
+      }
       recordingId.current = id
+      setSessionId(id)
+      setAudioTrack(audio || null)
       videoRecorder.current = recorder
       writes.current = Promise.resolve()
       writeError.current = null
+      encoderError.current = null
+      stopNotice.current = ''
       recordedTime.current = 0
       lastTick.current = performance.now()
       setElapsed(0)
       recorder.ondataavailable = ({ data }) => {
         if (!data.size) return
+        performanceStats.noteChunk()
         const activeId = id!
         writes.current = writes.current
           .then(async () => {
             if (writeError.current) return
-            await api.appendRecording(activeId, await data.arrayBuffer())
+            const started = performance.now()
+            await appendBlob(activeId, data, api.appendRecording)
+            performanceStats.noteWrite(performance.now() - started)
           })
           .catch((error: unknown) => {
             writeError.current = errorMessage(error)
@@ -338,21 +565,47 @@ export function useWebRecorder() {
             stop()
           })
       }
+      let notice = ''
+      const onAudioEnded = () => {
+        if (recorder.state === 'inactive') return
+        notice = '声音来源已断开，录制已停止。'
+        rememberStop(notice)
+        stop()
+      }
+      audioCapture?.sourceTrack.addEventListener('ended', onAudioEnded, { once: true })
+      audio?.addEventListener('ended', onAudioEnded, { once: true })
       recorder.onstop = () => {
         videoRecorder.current = null
-        void save()
+        output?.stop()
+        audioCapture?.stop()
+        recordingAudio.current = null
+        setAudioTrack(null)
+        void save(notice)
       }
       recorder.onerror = () => {
-        setError('视频编码失败，请停止后重新录制。')
+        // The encoder can still deliver its final dataavailable before stop.
+        // Only an actual write failure makes later blobs unsafe to append.
+        encoderError.current = '视频编码失败'
+        setError(encoderError.current)
         stop()
       }
       recorder.start(1000)
       setPhase('recording')
+      return true
     } catch (error) {
+      output?.stop()
+      setAudioTrack(null)
+      setSessionId(null)
+      audioCapture?.stop()
+      recordingAudio.current = null
+      videoRecorder.current = null
       if (id) await api.discardRecording(id).catch(() => undefined)
       recordingId.current = null
-      setError(errorMessage(error))
-      setPhase('ready')
+      if (alive.current) {
+        setError(errorMessage(error))
+        setPhase(source.active ? 'ready' : 'idle')
+      }
+      return false
     } finally {
       working.current = false
     }
@@ -374,11 +627,18 @@ export function useWebRecorder() {
   }
 
   async function discard() {
-    if (!recordingId.current || !window.desktop || working.current) return
+    if (
+      !recordingId.current ||
+      !window.desktop ||
+      working.current ||
+      !window.confirm('永久丢弃本次录制？此操作无法撤销。')
+    )
+      return
     working.current = true
     try {
       await window.desktop.discardRecording(recordingId.current)
       recordingId.current = null
+      setSessionId(null)
       setError('')
       setPhase(currentStream.current?.active ? 'ready' : 'idle')
     } catch (error) {
@@ -405,23 +665,81 @@ export function useWebRecorder() {
   }
 
   async function toggleCamera() {
-    if (!window.desktop || cameraBusy) return
+    if (!window.desktop || cameraBusy) return false
+    if (!camera?.running && (!preview || dirty || !currentStream.current?.active)) return false
     setCameraBusy(true)
     setError('')
     try {
       setCamera(
         await (camera?.running
           ? window.desktop.stopVirtualCamera()
-          : window.desktop.startVirtualCamera()),
+          : window.desktop.startVirtualCamera({
+              previewId: preview!.previewId,
+              requestedUrl: normalizeWebUrl(url),
+              layout,
+            })),
       )
+      return true
     } catch (error) {
       setError(errorMessage(error))
+      return false
     } finally {
       setCameraBusy(false)
     }
   }
 
+  const handleShortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (
+      e.repeat ||
+      e.isComposing ||
+      e.defaultPrevented ||
+      document.querySelector('[role="dialog"]') ||
+      (e.target instanceof HTMLElement &&
+        (e.target.isContentEditable || e.target.closest('input,textarea,select,[role="textbox"]')))
+    )
+      return
+    const key = getShortcut(e)
+    if (!key) return
+    const keys = options.keys
+    if (key === keys.start && phase === 'ready' && !dirty && !audioBlocked) void start()
+    else if (key === keys.pause && ['recording', 'paused'].includes(phase)) togglePause()
+    else if (key === keys.stop && ['recording', 'paused'].includes(phase)) stop()
+    else return
+    e.preventDefault()
+  })
+  const stopFromTray = useEffectEvent((target: 'record' | 'camera') => {
+    if (target === 'record') stop()
+    else if (camera?.running) void toggleCamera()
+  })
+  useEffect(() => {
+    const unsubscribe = window.desktop?.onTrayStop((target) => stopFromTray(target))
+    const onKey = (e: KeyboardEvent) => handleShortcut(e)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      unsubscribe?.()
+    }
+  }, [])
+  useEffect(() => {
+    void window.desktop
+      ?.updateTray({ phase, camera: Boolean(camera?.running), minimize: options.minimize })
+      .catch(() => undefined)
+  }, [phase, camera?.running, options.minimize])
   return {
+    ...performanceStats,
+    sessionId,
+    options,
+    configure,
+    audioBlocked,
+    capability,
+    checkAudio,
+    audioTrack,
+    dirty,
+    recoveries,
+    archive,
+    restoreUrl: () => {
+      if (preview && !settingsLocked) setUrl(preview.requestedUrl)
+    },
     url,
     setUrl,
     layout,
@@ -433,6 +751,13 @@ export function useWebRecorder() {
     elapsed,
     saved,
     format,
+    audioSource,
+    setAudioSource: (source: RecordingAudioSource) => updateAudioSettings({ source }),
+    audioInputId: audioSettings.inputId,
+    setAudioInputId: (inputId: string) => updateAudioSettings({ inputId }),
+    audioChannel: audioSettings.channel,
+    setAudioChannel: (channel: RecordingAudioChannel) => updateAudioSettings({ channel }),
+    systemAudioSupported,
     locked,
     settingsLocked,
     camera,

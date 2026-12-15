@@ -1,7 +1,44 @@
+import type { StorageAPI } from './storage'
+import type { RemoteAPI } from './remote'
+import type { LiveStatus } from './workbench'
+
+export interface CameraStats {
+  inputFps: number | null
+  updatedFps: number | null
+  publishedFps: number | null
+  replacementRate: number | null
+  ackMs: number[]
+  readMs: number[]
+  input: number
+  updated: number
+  published: number
+  replaced: number
+}
+export interface AppMetrics {
+  camera: CameraStats | null
+  processes: Array<{ pid: number; type: string; cpu: number; memoryKiB: number }>
+}
+export interface RecordingProfile {
+  resolution: 1080 | 1440
+  fps: 30 | 60
+  mbps: number
+}
+export interface PreviewBinding {
+  previewId: number
+  requestedUrl: string
+  layout: RecordingLayout
+}
+export interface TrayState {
+  phase: string
+  camera: boolean
+  minimize: boolean
+}
+
 export interface AppInfo {
   name: string
   version: string
   platform: string
+  systemAudioSupported: boolean
   versions: {
     electron: string
     chrome: string
@@ -10,17 +47,23 @@ export interface AppInfo {
 }
 
 /** Only explicitly exposed methods are available in the renderer. */
-export interface DesktopAPI {
+export interface DesktopAPI extends StorageAPI, RemoteAPI {
+  onLiveStatus: (listener: (s: LiveStatus) => void) => () => void
+  onTrayStop: (listener: (target: 'camera' | 'record') => void) => () => void
+  updateTray: (state: TrayState) => Promise<void>
+  getMetrics: () => Promise<AppMetrics>
   getAppInfo: () => Promise<AppInfo>
   selectDirectory: () => Promise<string | null>
+  getRecordingDirectory: () => Promise<string>
+  selectRecordingDirectory: () => Promise<string | null>
   loadPreview: (options: PreviewOptions) => Promise<PreviewInfo>
-  beginRecording: (format: VideoFormat) => Promise<string>
-  appendRecording: (id: string, data: ArrayBuffer) => Promise<void>
+  beginRecording: (format: VideoFormat, binding: PreviewBinding) => Promise<string>
+  appendRecording: (id: string, data: ArrayBuffer, endOfChunk?: boolean) => Promise<void>
   saveRecording: (id: string, duration: number) => Promise<SavedRecording | null>
   discardRecording: (id: string) => Promise<void>
   revealRecording: (id: string) => Promise<void>
   getVirtualCameraStatus: () => Promise<VirtualCameraStatus>
-  startVirtualCamera: () => Promise<VirtualCameraStatus>
+  startVirtualCamera: (binding: PreviewBinding) => Promise<VirtualCameraStatus>
   stopVirtualCamera: () => Promise<VirtualCameraStatus>
   onVirtualCameraStatus: (callback: (status: VirtualCameraStatus) => void) => () => void
   onPreviewError: (callback: (message: string) => void) => () => void
@@ -30,6 +73,8 @@ export interface DesktopAPI {
 }
 
 export interface DiscoveredWorkbench {
+  wsPort?: number
+  liveVersion?: 1
   name: string
   address: string
   port: number
@@ -44,6 +89,9 @@ export interface WorkbenchDiscoveryStatus {
 }
 
 export type RecordingLayout = 'landscape' | 'portrait'
+export type RecordingAudioSource = 'none' | 'system' | 'input'
+export const RECORDING_AUDIO_CHANNELS = ['original', 'mono', 'stereo', 'left', 'right'] as const
+export type RecordingAudioChannel = (typeof RECORDING_AUDIO_CHANNELS)[number]
 export type VideoFormat = 'mp4' | 'webm'
 export const VIDEO_FRAME_RATE = 60
 
@@ -69,7 +117,7 @@ export interface PreviewOptions {
   layout: RecordingLayout
 }
 
-export interface PreviewInfo extends PreviewOptions {
+export interface PreviewInfo extends PreviewOptions, PreviewBinding {
   title: string
   width: number
   height: number
@@ -86,8 +134,22 @@ export interface SavedRecording {
 }
 
 export const IPC_CHANNELS = {
+  liveStatus: 'live:status',
+  trayState: 'tray:state',
+  trayStop: 'tray:stop',
+  metrics: 'app:metrics',
+  getRecordingSpace: 'recording:space',
+  sealRecording: 'recording:seal',
+  listRecoverableRecordings: 'recording:recoveries',
+  exportRecovery: 'recording:export-recovery',
+  listRecordings: 'recording:history',
+  openRecording: 'recording:open',
+  removeRecording: 'recording:remove',
+  relocateRecording: 'recording:relocate',
   appInfo: 'app:info',
   selectDirectory: 'dialog:select-directory',
+  getRecordingDirectory: 'recording:get-directory',
+  selectRecordingDirectory: 'recording:select-directory',
   loadPreview: 'preview:load',
   previewError: 'preview:error',
   beginRecording: 'recording:begin',

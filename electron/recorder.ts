@@ -1,29 +1,31 @@
 import { app, BrowserWindow, dialog, powerSaveBlocker, session, shell } from 'electron'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdtemp, open, rm, stat, type FileHandle } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { access, constants, lstat, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
+import { RecordingStorage, type PendingRecording } from './recording-storage'
+import { observeLiveStatus } from './live-status'
 import { normalizeWebUrl } from '../shared/url'
 import { VirtualCameraOutput } from './virtual-camera'
 import {
   IPC_CHANNELS,
   RECORDING_LAYOUTS,
   VIDEO_FRAME_RATE,
+  type PreviewBinding,
   type PreviewInfo,
   type PreviewOptions,
   type SavedRecording,
   type VideoFormat,
 } from '../shared/types'
 
-interface RecordingFile {
-  id: string
-  directory: string
-  file: string
-  handle: FileHandle | null
-  queue: Promise<void>
-  format: VideoFormat
-  preview: PreviewInfo
-  blocker: number
-  writingError: Error | null
+async function isWritableDirectory(directory: string): Promise<boolean> {
+  if (!isAbsolute(directory)) return false
+  try {
+    if (!(await stat(directory)).isDirectory()) return false
+    await access(directory, constants.W_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** Remote pages never receive a preload bridge or share the control window's session. */
@@ -32,24 +34,62 @@ export class WebRecorder {
   private preview: PreviewInfo | null = null
   private loading: Promise<PreviewInfo> | null = null
   private loadGeneration = 0
-  private recording: RecordingFile | null = null
-  private saved = new Map<string, SavedRecording>()
+  private readonly storage = new RecordingStorage(app.getPath('userData'))
+  private recording: PendingRecording | null = null
+  private blocker: number | null = null
+  private controlGeneration = 0
+  private sealing: Promise<void> = Promise.resolve()
   private saving = false
   private beginning = false
+  private selectingDirectory = false
+  private readonly recordingDirectoryFile = join(
+    app.getPath('userData'),
+    'recording-directory.json',
+  )
   private readonly camera: VirtualCameraOutput
 
   constructor(private readonly owner: BrowserWindow) {
     this.camera = new VirtualCameraOutput(owner)
+    // The renderer loses MediaRecorder on reload/crash. Keep its durable prefix.
+    const detached = () => {
+      this.controlGeneration++
+      if (this.recording && !this.saving)
+        void this.sealRecording(this.recording.id).catch(console.error)
+    }
+    owner.webContents.on('did-start-navigation', ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) detached()
+    })
+    owner.webContents.on('render-process-gone', detached)
   }
 
   cameraStatus() {
     return this.camera.status()
   }
 
-  startCamera() {
-    if (!this.preview || !this.target || this.loading || this.target.isDestroyed())
+  cameraStats() {
+    return this.camera.stats()
+  }
+
+  private requirePreview(binding: PreviewBinding) {
+    const preview = this.preview
+    const target = this.target
+    if (!preview || !target || this.loading || target.isDestroyed())
       throw new Error('请先加载网页。')
-    return this.camera.start(this.target.webContents, this.preview)
+    if (
+      !binding ||
+      binding.previewId !== preview.previewId ||
+      binding.layout !== preview.layout ||
+      typeof binding.requestedUrl !== 'string' ||
+      normalizeWebUrl(binding.requestedUrl) !== preview.requestedUrl ||
+      target.webContents.getURL() !== preview.url
+    )
+      throw new Error('网页地址或画幅已变化，请重新加载。')
+    return { preview, target }
+  }
+
+  startCamera(binding: PreviewBinding) {
+    const { preview, target } = this.requirePreview(binding)
+    return this.camera.start(target.webContents, preview)
   }
 
   stopCamera() {
@@ -120,9 +160,14 @@ export class WebRecorder {
       },
     })
     this.target = target
+    observeLiveStatus(target.webContents, this.owner.webContents, () =>
+      this.target === target ? this.preview : null,
+    )
     // Every shared texture must be released, including when the camera is stopped.
     target.webContents.on('paint', (event) => {
-      if (event.texture) this.camera.submitTexture(event.texture)
+      if (!event.texture) return
+      if (this.target === target) this.camera.submitTexture(event.texture)
+      else event.texture.release()
     })
     target.webContents.setAudioMuted(true)
     target.webContents.setFrameRate(VIDEO_FRAME_RATE)
@@ -136,12 +181,23 @@ export class WebRecorder {
     }
     target.webContents.on('will-navigate', checkNavigation)
     target.webContents.on('will-redirect', checkNavigation)
-    target.webContents.on('render-process-gone', () => {
-      void this.camera.stop()
+    const invalidate = (message: string) => {
+      if (this.target !== target || this.loadGeneration !== generation) return
       this.preview = null
-      if (!this.owner.isDestroyed())
-        this.owner.webContents.send(IPC_CHANNELS.previewError, '网页进程已退出，请重新加载。')
+      void this.camera.stop()
+      if (!this.owner.isDestroyed()) this.owner.webContents.send(IPC_CHANNELS.previewError, message)
+    }
+    target.webContents.on('did-start-navigation', ({ isMainFrame, url, isSameDocument }) => {
+      if (
+        !isMainFrame ||
+        this.loading ||
+        !this.preview ||
+        (isSameDocument && url === this.preview.url)
+      )
+        return
+      invalidate('页面已跳转，请重新加载后确认录制画面。')
     })
+    target.webContents.on('render-process-gone', () => invalidate('网页进程已退出，请重新加载。'))
 
     this.loading = (async () => {
       let timeout: ReturnType<typeof setTimeout> | undefined
@@ -158,7 +214,9 @@ export class WebRecorder {
         if (generation !== this.loadGeneration || target.isDestroyed())
           throw new Error('网页加载已取消。')
         this.preview = {
-          url: target.webContents.getURL(),
+          previewId: generation,
+          requestedUrl: url,
+          url: normalizeWebUrl(target.webContents.getURL()),
           layout: options.layout,
           width: layout.width,
           height: layout.height,
@@ -176,146 +234,226 @@ export class WebRecorder {
     return this.loading
   }
 
-  async begin(format: VideoFormat): Promise<string> {
+  async begin(format: VideoFormat, binding: PreviewBinding): Promise<string> {
     if (format !== 'mp4' && format !== 'webm') throw new Error('不支持的视频格式。')
-    if (!this.preview || !this.target || this.target.isDestroyed())
-      throw new Error('请先加载网页。')
-    if (this.hasRecording) throw new Error('还有未保存的录制。')
-    // Reserve immediately, so concurrent IPC calls cannot create multiple recordings.
+    if (this.hasRecording || this.saving) throw new Error('还有未保存的录制。')
+    const { preview } = this.requirePreview(binding)
+    const generation = this.controlGeneration
     this.beginning = true
-    let directory: string | null = null
     try {
-      directory = await mkdtemp(join(app.getPath('temp'), 'vomate-recording-'))
-      const file = join(directory, `video.${format}`)
-      const handle = await open(file, 'wx')
-      const id = randomUUID()
-      this.recording = {
-        id,
-        directory,
-        file,
-        handle,
-        format,
-        preview: { ...this.preview },
-        queue: Promise.resolve(),
-        blocker: powerSaveBlocker.start('prevent-app-suspension'),
-        writingError: null,
+      const pending = await this.storage.create(format, preview.layout)
+      try {
+        if (generation !== this.controlGeneration) throw new Error('录制窗口已重载。')
+        this.requirePreview(binding)
+        this.blocker = powerSaveBlocker.start('prevent-app-suspension')
+        this.recording = pending
+        return pending.id
+      } catch (error) {
+        await pending.finish().catch(console.error)
+        await this.storage.remove(pending.id).catch(console.error)
+        throw error
       }
-      return id
-    } catch (error) {
-      if (directory) await this.removeTemporaryDirectory(directory)
-      throw error
     } finally {
       this.beginning = false
     }
   }
 
-  append(id: string, data: ArrayBuffer): Promise<void> {
-    const recording = this.requireRecording(id)
-    if (!recording.handle || this.saving) throw new Error('录制已经停止。')
-    if (!(data instanceof ArrayBuffer) || data.byteLength > 32 * 1024 * 1024)
-      throw new Error('视频分段数据无效。')
-    if (recording.writingError) throw recording.writingError
-    const buffer = Buffer.from(data)
-    const written = recording.queue.then(async () => {
-      if (!recording.handle) throw new Error('录制文件已关闭。')
-      await recording.handle.writeFile(buffer)
-    })
-    // Keep the rejection handled while retaining the actual error for save/retry.
-    recording.queue = written.catch((error: unknown) => {
-      recording.writingError = error instanceof Error ? error : new Error(String(error))
-    })
-    return written
-  }
-
-  async save(id: string, duration: number): Promise<SavedRecording | null> {
-    const recording = this.requireRecording(id)
-    if (this.saving) throw new Error('正在保存录制。')
-    if (!Number.isFinite(duration) || duration < 0) throw new Error('录制时长无效。')
-    this.saving = true
-    try {
-      await recording.queue
-      if (recording.writingError) throw recording.writingError
-      if (recording.handle) {
-        await recording.handle.sync()
-        await recording.handle.close()
-        recording.handle = null
-      }
-      if (powerSaveBlocker.isStarted(recording.blocker)) powerSaveBlocker.stop(recording.blocker)
-      if ((await stat(recording.file)).size === 0) throw new Error('录制没有生成视频，请重新录制。')
-      const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-      const site = new URL(recording.preview.url).hostname.replace(/[^\w.-]/g, '_')
-      const defaultName = `${site}-${RECORDING_LAYOUTS[recording.preview.layout].ratio.replace(':', 'x')}-${timestamp}.${recording.format}`
-      const result = await dialog.showSaveDialog(this.owner, {
-        title: '保存网页录制',
-        defaultPath: join(app.getPath('videos'), defaultName),
-        filters: [
-          { name: recording.format.toUpperCase() + ' 视频', extensions: [recording.format] },
-        ],
-      })
-      if (result.canceled || !result.filePath) return null
-      // Only the main-process native save dialog can choose a destination path.
-      const destination = result.filePath.toLowerCase().endsWith(`.${recording.format}`)
-        ? result.filePath
-        : `${result.filePath}.${recording.format}`
-      await copyFile(recording.file, destination)
-      const saved: SavedRecording = {
-        id,
-        name: basename(destination),
-        path: destination,
-        size: (await stat(destination)).size,
-        duration,
-        layout: recording.preview.layout,
-        format: recording.format,
-      }
-      this.saved.set(id, saved)
-      await this.releaseRecording(recording)
-      return saved
-    } finally {
-      this.saving = false
-    }
-  }
-
-  async discard(id: string): Promise<void> {
-    if (this.saving) throw new Error('正在保存录制。')
-    await this.releaseRecording(this.requireRecording(id))
-  }
-
-  reveal(id: string): void {
-    const recording = this.saved.get(id)
-    if (!recording) throw new Error('找不到这个录制文件。')
-    shell.showItemInFolder(recording.path)
-  }
-
-  dispose(): void {
-    void this.camera.stop()
-    if (this.target && !this.target.isDestroyed()) this.target.destroy()
-    if (this.recording) void this.releaseRecording(this.recording).catch(console.error)
-  }
-
-  private requireRecording(id: string): RecordingFile {
+  private requireRecording(id: string) {
     if (!this.recording || this.recording.id !== id) throw new Error('录制会话已失效。')
     return this.recording
   }
 
-  private async releaseRecording(recording: RecordingFile): Promise<void> {
-    await recording.queue
-    if (recording.handle) {
-      await recording.handle.close()
-      recording.handle = null
+  async append(id: string, data: ArrayBuffer, endOfChunk = true) {
+    const session = this.requireRecording(id)
+    if (this.saving) throw new Error('录制已经停止。')
+    try {
+      await session.append(data, endOfChunk)
+    } catch (error) {
+      if (!this.saving) await this.sealRecording(id)
+      throw error
     }
-    if (powerSaveBlocker.isStarted(recording.blocker)) powerSaveBlocker.stop(recording.blocker)
-    await this.removeTemporaryDirectory(recording.directory)
-    if (this.recording === recording) this.recording = null
   }
 
-  private async removeTemporaryDirectory(directory: string): Promise<void> {
-    const safe = resolve(directory)
-    if (
-      dirname(safe) !== resolve(app.getPath('temp')) ||
-      !basename(safe).startsWith('vomate-recording-')
-    ) {
-      throw new Error('Unexpected temporary directory')
+  private releaseBlocker() {
+    if (this.blocker !== null && powerSaveBlocker.isStarted(this.blocker))
+      powerSaveBlocker.stop(this.blocker)
+    this.blocker = null
+  }
+
+  async sealRecording(id: string): Promise<void> {
+    if (this.recording?.id !== id) {
+      await this.sealing
+      await this.storage.entry(id)
+      return
     }
-    await rm(safe, { recursive: true, force: true })
+    if (this.saving) throw new Error('正在保存录制。')
+    const pending = this.recording
+    this.recording = null
+    this.releaseBlocker()
+    // A full disk can prevent the final update. The previous checkpoint remains usable.
+    this.sealing = pending.finish().catch(console.error)
+    await this.sealing
+  }
+
+  getRecordingSpace() {
+    return this.storage.space(this.recording?.writtenBytes)
+  }
+
+  async listRecoverableRecordings() {
+    await this.sealing
+    const entries = await this.storage.list()
+    return entries.filter((row) => row.id !== this.recording?.id)
+  }
+
+  async getRecordingDirectory(): Promise<string> {
+    try {
+      const directory: unknown = JSON.parse(await readFile(this.recordingDirectoryFile, 'utf8'))
+      if (typeof directory === 'string' && (await isWritableDirectory(directory))) return directory
+    } catch {
+      // A missing or invalid preference uses the system default.
+    }
+    return app.getPath('videos')
+  }
+
+  async selectRecordingDirectory(): Promise<string | null> {
+    if (this.selectingDirectory) throw new Error('录制视频位置选择窗口已打开。')
+    this.selectingDirectory = true
+    try {
+      const result = await dialog.showOpenDialog(this.owner, {
+        title: '选择录制视频位置',
+        defaultPath: await this.getRecordingDirectory(),
+        properties: ['openDirectory', 'createDirectory'],
+      })
+      const selected = result.filePaths[0]
+      if (result.canceled || !selected) return null
+      if (!(await isWritableDirectory(selected))) throw new Error('请选择可写入的文件夹。')
+
+      const temporaryFile = `${this.recordingDirectoryFile}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temporaryFile, JSON.stringify(selected), { flag: 'wx', mode: 0o600 })
+        await rename(temporaryFile, this.recordingDirectoryFile)
+      } catch (error) {
+        await rm(temporaryFile, { force: true }).catch(() => undefined)
+        throw new Error('无法保存录制视频位置，请重试。', { cause: error })
+      }
+      return selected
+    } finally {
+      this.selectingDirectory = false
+    }
+  }
+
+  private async exclusive<T>(operation: () => Promise<T>) {
+    if (this.saving || this.beginning) throw new Error('正在处理录像，请稍候。')
+    this.saving = true
+    const generation = this.controlGeneration
+    try {
+      return await operation()
+    } finally {
+      this.saving = false
+      if (generation !== this.controlGeneration && this.recording)
+        await this.sealRecording(this.recording.id)
+    }
+  }
+
+  private async chooseDestination(id: string, site: string): Promise<SavedRecording | null> {
+    const { format, layout, createdAt, size, incomplete } = await this.storage.entry(id)
+    if (!size) throw new Error('没有可导出的完整分段。')
+    const timestamp = new Date(createdAt).toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const name =
+      [site, RECORDING_LAYOUTS[layout].ratio.replace(':', 'x'), timestamp].join('-') + '.' + format
+    const result = await dialog.showSaveDialog(this.owner, {
+      title: incomplete ? '导出已恢复的片段（可能无法播放）' : '保存网页录制',
+      defaultPath: join(await this.getRecordingDirectory(), name),
+      filters: [{ name: format.toUpperCase() + ' 视频', extensions: [format] }],
+    })
+    if (result.canceled || !result.filePath) return null
+    let destination = result.filePath
+    if (!destination.toLowerCase().endsWith('.' + format)) {
+      destination += '.' + format
+      // The native dialog did not confirm overwriting a different, suffixed path.
+      const collision = await lstat(destination).catch((error) => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      if (collision) throw new Error('补全扩展名后已有同名文件，请改名后再试。')
+    }
+    return this.storage.export(id, destination)
+  }
+
+  async save(id: string, duration: number) {
+    const session = this.requireRecording(id)
+    if (!Number.isFinite(duration) || duration < 0) throw new Error('录制时长无效。')
+    return this.exclusive(async () => {
+      this.releaseBlocker()
+      await session.finish(duration)
+      const site = this.preview
+        ? new URL(this.preview.url).hostname.replace(/[^\w.-]/g, '_')
+        : '录制'
+      const saved = await this.chooseDestination(id, site)
+      if (saved) this.recording = null
+      return saved
+    })
+  }
+
+  async exportRecovery(id: string) {
+    if (this.recording) throw new Error('请先结束当前录制。')
+    return this.exclusive(async () => {
+      await this.sealing
+      return this.chooseDestination(id, '恢复录像')
+    })
+  }
+
+  async discard(id: string) {
+    if (this.recording) this.requireRecording(id)
+    return this.exclusive(async () => {
+      await this.sealing
+      const current = this.recording
+      if (current) {
+        this.releaseBlocker()
+        await current.finish().catch(console.error)
+      }
+      await this.storage.remove(id)
+      if (current) this.recording = null
+    })
+  }
+
+  listRecordings() {
+    return this.storage.history()
+  }
+
+  async reveal(id: string) {
+    shell.showItemInFolder((await this.storage.savedFile(id)).path)
+  }
+
+  async openRecording(id: string) {
+    const message = await shell.openPath((await this.storage.savedFile(id)).path)
+    if (message) throw new Error('无法播放录像，请检查默认播放器。')
+  }
+
+  removeRecording(id: string) {
+    if (this.recording) throw new Error('请先结束当前录制。')
+    return this.exclusive(() => this.storage.forget(id))
+  }
+
+  relocateRecording(id: string) {
+    if (this.recording) throw new Error('请先结束当前录制。')
+    return this.exclusive(async () => {
+      const saved = await this.storage.find(id)
+      const selected = await dialog.showOpenDialog(this.owner, {
+        title: '重新定位录像',
+        defaultPath: saved.path,
+        properties: ['openFile'],
+        filters: [{ name: '录像', extensions: [saved.format] }],
+      })
+      if (selected.canceled || !selected.filePaths[0]) return null
+      return this.storage.relocate(id, selected.filePaths[0])
+    })
+  }
+
+  dispose(): void {
+    this.controlGeneration++
+    void this.camera.stop()
+    if (this.target && !this.target.isDestroyed()) this.target.destroy()
+    if (this.recording && !this.saving)
+      void this.sealRecording(this.recording.id).catch(console.error)
   }
 }

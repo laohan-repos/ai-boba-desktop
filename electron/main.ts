@@ -1,4 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, powerMonitor, shell } from 'electron'
+import { createTray } from './tray'
+import { registerRemote } from './remote-ipc'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  powerMonitor,
+  shell,
+  systemPreferences,
+} from 'electron'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { IPC_CHANNELS, type AppInfo } from '../shared/types'
@@ -8,7 +18,13 @@ import { DEFAULT_WORKBENCH_ORIGIN } from '../shared/workbench'
 
 const directory = fileURLToPath(new URL('.', import.meta.url))
 const devServerUrl = process.env.ELECTRON_RENDERER_URL
+const iconPath = devServerUrl
+  ? join(app.getAppPath(), 'public', 'vomate-logo.png')
+  : join(directory, '../renderer/vomate-logo.png')
 let mainWindow: BrowserWindow | null = null
+if (!app.requestSingleInstanceLock()) app.exit(0)
+let tray: ReturnType<typeof createTray> | null = null
+app.on('second-instance', () => tray?.restore())
 let recorder: WebRecorder | null = null
 let workbenchDiscovery: WorkbenchDiscovery | null = null
 const externalHosts = new Set([
@@ -31,6 +47,12 @@ function isTrustedSender(url: string): boolean {
   }
 }
 
+function supportsSystemAudio(): boolean {
+  if (process.platform !== 'darwin') return process.platform === 'win32'
+  const [major, minor] = process.getSystemVersion().split('.').map(Number)
+  return major > 14 || (major === 14 && minor >= 2)
+}
+
 function registerIPC(): void {
   const authorize = (event: Electron.IpcMainInvokeEvent) => {
     if (
@@ -44,12 +66,42 @@ function registerIPC(): void {
     if (!recorder) throw new Error('Recorder unavailable')
     return recorder
   }
+  registerRemote(authorize, () => mainWindow)
+  ipcMain.handle(IPC_CHANNELS.trayState, (event, state) => {
+    authorize(event)
+    tray?.update(state)
+  })
+  ipcMain.handle(IPC_CHANNELS.metrics, (event) => {
+    const camera = authorize(event).cameraStats()
+    const processes = app
+      .getAppMetrics()
+      .map(({ pid, type, cpu, memory }) => ({
+        pid,
+        type,
+        cpu: cpu.percentCPUUsage,
+        memoryKiB: memory.workingSetSize,
+      }))
+    return { camera, processes }
+  })
+  ipcMain.handle(IPC_CHANNELS.getRecordingSpace, (event) => authorize(event).getRecordingSpace())
+  ipcMain.handle(IPC_CHANNELS.listRecoverableRecordings, (event) =>
+    authorize(event).listRecoverableRecordings(),
+  )
+  ipcMain.handle(IPC_CHANNELS.listRecordings, (event) => authorize(event).listRecordings())
+  ipcMain.handle(IPC_CHANNELS.sealRecording, (event, id) => authorize(event).sealRecording(id))
+  ipcMain.handle(IPC_CHANNELS.exportRecovery, (event, id) => authorize(event).exportRecovery(id))
+  ipcMain.handle(IPC_CHANNELS.openRecording, (event, id) => authorize(event).openRecording(id))
+  ipcMain.handle(IPC_CHANNELS.removeRecording, (event, id) => authorize(event).removeRecording(id))
+  ipcMain.handle(IPC_CHANNELS.relocateRecording, (event, id) =>
+    authorize(event).relocateRecording(id),
+  )
   ipcMain.handle(IPC_CHANNELS.appInfo, (event): AppInfo => {
     authorize(event)
     return {
       name: app.getName(),
       version: app.getVersion(),
       platform: process.platform,
+      systemAudioSupported: supportsSystemAudio(),
       versions: {
         electron: process.versions.electron,
         chrome: process.versions.chrome,
@@ -68,10 +120,18 @@ function registerIPC(): void {
     })
     return result.canceled ? null : (result.filePaths[0] ?? null)
   })
+  ipcMain.handle(IPC_CHANNELS.getRecordingDirectory, (event) =>
+    authorize(event).getRecordingDirectory(),
+  )
+  ipcMain.handle(IPC_CHANNELS.selectRecordingDirectory, (event) =>
+    authorize(event).selectRecordingDirectory(),
+  )
   ipcMain.handle(IPC_CHANNELS.loadPreview, (event, options) => authorize(event).load(options))
-  ipcMain.handle(IPC_CHANNELS.beginRecording, (event, format) => authorize(event).begin(format))
-  ipcMain.handle(IPC_CHANNELS.appendRecording, (event, id, data) =>
-    authorize(event).append(id, data),
+  ipcMain.handle(IPC_CHANNELS.beginRecording, (event, format, binding) =>
+    authorize(event).begin(format, binding),
+  )
+  ipcMain.handle(IPC_CHANNELS.appendRecording, (event, id, data, end) =>
+    authorize(event).append(id, data, end),
   )
   ipcMain.handle(IPC_CHANNELS.saveRecording, (event, id, duration) =>
     authorize(event).save(id, duration),
@@ -79,7 +139,9 @@ function registerIPC(): void {
   ipcMain.handle(IPC_CHANNELS.discardRecording, (event, id) => authorize(event).discard(id))
   ipcMain.handle(IPC_CHANNELS.revealRecording, (event, id) => authorize(event).reveal(id))
   ipcMain.handle(IPC_CHANNELS.virtualCameraStatus, (event) => authorize(event).cameraStatus())
-  ipcMain.handle(IPC_CHANNELS.virtualCameraStart, (event) => authorize(event).startCamera())
+  ipcMain.handle(IPC_CHANNELS.virtualCameraStart, (event, binding) =>
+    authorize(event).startCamera(binding),
+  )
   ipcMain.handle(IPC_CHANNELS.virtualCameraStop, (event) => authorize(event).stopCamera())
   ipcMain.handle(IPC_CHANNELS.workbenchDiscoveryStatus, (event) => {
     authorize(event)
@@ -98,7 +160,8 @@ function createWindow(): void {
     minWidth: 1000,
     minHeight: 720,
     title: 'Vomate · 网页录屏',
-    backgroundColor: '#fafafa',
+    icon: iconPath,
+    backgroundColor: '#f4f7f6',
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -111,6 +174,7 @@ function createWindow(): void {
   })
   mainWindow = window
   recorder = new WebRecorder(window)
+  tray = createTray(window, iconPath)
   workbenchDiscovery?.start()
 
   window.once('ready-to-show', () => window.show())
@@ -128,21 +192,49 @@ function createWindow(): void {
   window.webContents.on('will-navigate', (event, url) => {
     if (!isTrustedSender(url)) event.preventDefault()
   })
-  window.webContents.session.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(
-      contents.id === window.webContents.id &&
-        (permission === 'display-capture' || permission === 'media' || permission === 'fullscreen'),
-    )
-  })
+  window.webContents.session.setPermissionRequestHandler(
+    (contents, permission, callback, details) => {
+      if (window.isDestroyed() || contents.id !== window.webContents.id) {
+        callback(false)
+        return
+      }
+      if (permission !== 'media') {
+        callback(permission === 'display-capture' || permission === 'fullscreen')
+        return
+      }
+      const trustedMediaRequest =
+        details.isMainFrame && isTrustedSender(details.requestingUrl) && 'mediaTypes' in details
+      if (!trustedMediaRequest) {
+        callback(false)
+        return
+      }
+      // Electron 44 also routes display requests here, with no device media types.
+      if (details.mediaTypes?.length === 0) {
+        callback(true)
+        return
+      }
+      const microphone = details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio'
+      if (!microphone || process.platform !== 'darwin') {
+        callback(microphone)
+        return
+      }
+      void systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false))
+    },
+  )
   window.webContents.session.setPermissionCheckHandler(
-    (contents, permission) =>
+    (contents, permission, _requestingOrigin, details) =>
+      !window.isDestroyed() &&
       contents?.id === window.webContents.id &&
-      (permission === 'display-capture' || permission === 'media' || permission === 'fullscreen'),
+      (permission === 'media'
+        ? details.isMainFrame &&
+          details.mediaType === 'audio' &&
+          isTrustedSender(details.requestingUrl ?? '')
+        : permission === 'display-capture' || permission === 'fullscreen'),
   )
   window.webContents.session.setDisplayMediaRequestHandler(async (request, callback) => {
     if (
       request.frame !== window.webContents.mainFrame ||
-      request.audioRequested ||
+      (request.audioRequested && (!request.userGesture || !supportsSystemAudio())) ||
       !request.videoRequested ||
       !isTrustedSender(request.frame?.url ?? '') ||
       !recorder
@@ -156,7 +248,7 @@ function createWindow(): void {
       return
     }
     try {
-      callback({ video: frame })
+      callback(request.audioRequested ? { video: frame, audio: 'loopback' } : { video: frame })
     } catch {
       callback(null)
     }
@@ -164,6 +256,7 @@ function createWindow(): void {
   window.on('close', (event) => {
     if (recorder?.hasRecording) {
       event.preventDefault()
+      tray?.restore()
       void dialog.showMessageBox(window, {
         type: 'info',
         title: '录制尚未保存',
@@ -176,6 +269,7 @@ function createWindow(): void {
     recorder?.dispose()
     recorder = null
     mainWindow = null
+    tray = null
   })
 
   const loaded = devServerUrl
@@ -188,6 +282,7 @@ function createWindow(): void {
 
 app.whenReady().then(() => {
   app.setAppUserModelId('com.vomate.desktop')
+  if (!app.isPackaged) app.dock?.setIcon(iconPath)
   workbenchDiscovery = new WorkbenchDiscovery({
     cacheFile: join(app.getPath('userData'), 'workbench.json'),
     knownOrigins: [DEFAULT_WORKBENCH_ORIGIN],
@@ -204,7 +299,8 @@ app.whenReady().then(() => {
   registerIPC()
   createWindow()
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (!mainWindow) createWindow()
+    else tray?.restore()
   })
 })
 

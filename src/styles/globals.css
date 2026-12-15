@@ -33,46 +33,46 @@
 
 :root {
   --radius: 0.625rem;
-  --background: #fafafa;
-  --foreground: #202128;
+  --background: #f4f7f6;
+  --foreground: #152e27;
   --card: #ffffff;
-  --card-foreground: #202128;
+  --card-foreground: #152e27;
   --popover: #ffffff;
-  --popover-foreground: #202128;
-  --primary: #4f46e5;
+  --popover-foreground: #152e27;
+  --primary: #116b52;
   --primary-foreground: #ffffff;
-  --secondary: #f0efff;
-  --secondary-foreground: #4f46e5;
-  --muted: #f0f0f3;
-  --muted-foreground: #767680;
-  --accent: #f0efff;
-  --accent-foreground: #4f46e5;
+  --secondary: #e5f3ed;
+  --secondary-foreground: #116b52;
+  --muted: #ebf1ee;
+  --muted-foreground: #60736c;
+  --accent: #e5f3ed;
+  --accent-foreground: #116b52;
   --destructive: #dc2626;
-  --border: #e7e7ed;
-  --input: #dcdce5;
-  --ring: #6d64ed;
+  --border: #dce5e0;
+  --input: #d0ded7;
+  --ring: #288264;
   --sidebar: #ffffff;
 }
 
 .dark {
-  --background: #15151a;
+  --background: #101a16;
   --foreground: #f1f1f5;
-  --card: #1c1c23;
+  --card: #192720;
   --card-foreground: #f1f1f5;
-  --popover: #1c1c23;
+  --popover: #192720;
   --popover-foreground: #f1f1f5;
-  --primary: #9690ff;
-  --primary-foreground: #17152e;
-  --secondary: #29263f;
-  --secondary-foreground: #b4afff;
-  --muted: #24242d;
-  --muted-foreground: #9a9aa9;
-  --accent: #29263f;
-  --accent-foreground: #b4afff;
+  --primary: #71d6ad;
+  --primary-foreground: #08291f;
+  --secondary: #1b3d32;
+  --secondary-foreground: #9ce7c5;
+  --muted: #22352f;
+  --muted-foreground: #a2b7ae;
+  --accent: #1b3d32;
+  --accent-foreground: #9ce7c5;
   --destructive: #f87171;
-  --border: #30303b;
-  --input: #3a3a48;
-  --ring: #9690ff;
+  --border: #2c433a;
+  --input: #385545;
+  --ring: #71d6ad;
   --sidebar: #1a1a21;
 }
 
@@ -93,10 +93,12 @@
 }
 
 .preview-stage {
-  height: 540px;
+  flex: 1;
+  min-height: 0;
+  container-type: size;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: 18px;
   background-color: var(--muted);
   background-image: radial-gradient(var(--input) 1px, transparent 1px);
   background-size: 16px 16px;
@@ -105,18 +107,19 @@
 .preview-frame {
   position: relative;
   overflow: hidden;
+  border-radius: 6px;
   background: var(--card);
   border: 1px solid var(--border);
   box-shadow: 0 8px 30px #0000000d;
 }
 
 .preview-frame.landscape {
-  width: min(100%, 874px);
+  width: min(100cqw, 177.77778cqh);
   aspect-ratio: 16 / 9;
 }
 
 .preview-frame.portrait {
-  height: 492px;
+  height: min(100cqh, 177.77778cqw);
   aspect-ratio: 9 / 16;
 }
 
@@ -137,6 +140,7 @@
 }
 
 .preview-stage:fullscreen .preview-frame {
+  border-radius: 0;
   border: 0;
   box-shadow: none;
   background: #000;
@@ -150,4 +154,13 @@
 .preview-stage:fullscreen .preview-frame.portrait {
   width: min(100vw, calc(100vh * 9 / 16));
   height: auto;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--input) transparent;
 }

@@ -360,11 +360,18 @@ export class WorkbenchDiscovery {
         if (this.lastAttempts.size > 64)
           this.lastAttempts.delete(this.lastAttempts.keys().next().value!)
         if (!this.current) this.update('checking', '正在验证工作台连接…')
-        if (!(await this.verify(origin, controller.signal))) continue
+        const capabilities = await this.verify(origin, controller.signal)
+        if (!capabilities) continue
         if (!this.running || generation !== this.generation) return
         const changed = this.current?.origin !== origin
-        this.current = { name: candidate.name, address, port: candidate.port, origin }
-        this.update('found', '已连接 Mac 工作台 · ' + address + ':' + candidate.port, this.current)
+        this.current = {
+          name: candidate.name,
+          address,
+          port: candidate.port,
+          origin,
+          ...capabilities,
+        }
+        this.update('found', '已发现 Mac 工作台 ' + address + ':' + candidate.port, this.current)
         if (changed) this.saveCache(this.current)
         return
       }
@@ -388,7 +395,10 @@ export class WorkbenchDiscovery {
     for (const network of this.networks) this.browse(network)
   }
 
-  private async verify(origin: string, parent: AbortSignal): Promise<boolean> {
+  private async verify(
+    origin: string,
+    parent: AbortSignal,
+  ): Promise<Pick<DiscoveredWorkbench, 'wsPort' | 'liveVersion'> | false> {
     const controller = new AbortController()
     const abort = () => controller.abort()
     parent.addEventListener('abort', abort, { once: true })
@@ -398,7 +408,7 @@ export class WorkbenchDiscovery {
       const response = await fetch(origin + WORKBENCH_IDENTITY_PATH, {
         signal: controller.signal,
         redirect: 'error',
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', 'X-Vomate-Live': '1' },
       })
       if (!response.ok || !response.body) return false
       const reader = response.body.getReader()
@@ -414,8 +424,16 @@ export class WorkbenchDiscovery {
       const identity = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
         app?: unknown
         version?: unknown
+        wsPort?: unknown
+        liveVersion?: unknown
       }
-      return identity?.app === WORKBENCH_APP && identity?.version === WORKBENCH_VERSION
+      if (identity?.app !== WORKBENCH_APP || identity.version !== WORKBENCH_VERSION) return false
+      return {
+        ...(identity.liveVersion === 1 ? { liveVersion: 1 } : {}),
+        ...(typeof identity.wsPort === 'number' && validPort(identity.wsPort)
+          ? { wsPort: identity.wsPort }
+          : {}),
+      }
     } catch {
       return false
     } finally {

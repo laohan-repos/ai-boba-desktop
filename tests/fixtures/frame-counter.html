@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>播吧录制帧率测试</title>
+  <style>
+    body {
+      background: #102e29;
+      color: white;
+      margin: 0;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+  <canvas aria-label="动态帧编号和校验条"></canvas>
+  <script type="module">
+    import { columns, counterLimit, markerRow } from './frame-marker.mjs'
+    const canvas = document.querySelector('canvas')
+    const ctx = canvas.getContext('2d', { alpha: false })
+    const fps = new URLSearchParams(location.search).get('fps') === '30' ? 30 : 60
+    let start,
+      previous = -1
+    function draw(t) {
+      start ??= t
+      // Wall time makes scheduling stalls visible in the end-to-end measurement.
+      const id = Math.round(((t - start) * fps) / 1000)
+      if (id >= counterLimit) return
+      requestAnimationFrame(draw)
+      if (id === previous && innerWidth === canvas.width && innerHeight === canvas.height) return
+      previous = id
+      if (innerWidth !== canvas.width || innerHeight !== canvas.height) {
+        canvas.width = innerWidth
+        canvas.height = innerHeight
+      }
+      const { width: w, height: h } = canvas
+      const unit = Math.min(w, h)
+      ctx.fillStyle = '#102e29'
+      ctx.fillRect(0, 0, w, h)
+      markerRow(id, fps).forEach((v, i) => {
+        const x = Math.round((i * w) / columns)
+        ctx.fillStyle = v ? 'white' : 'black'
+        ctx.fillRect(x, 0, Math.round(((i + 1) * w) / columns) - x, Math.ceil(h / 16))
+      })
+      ctx.fillStyle = '#99e4be'
+      ctx.textAlign = 'center'
+      ctx.font = '500 ' + unit * 0.038 + 'px sans-serif'
+      ctx.fillText('播吧录制测试    ' + fps + ' FPS    ' + w + ' × ' + h, w / 2, h * 0.32)
+      ctx.fillStyle = 'white'
+      ctx.font = 'bold ' + unit * 0.16 + 'px monospace'
+      ctx.fillText(String(id).padStart(8, '0'), w / 2, h * 0.56, w * 0.94)
+      ctx.fillStyle = '#99e4be'
+      const x = w * (0.5 + 0.39 * Math.sin((id * Math.PI) / fps))
+      ctx.fillRect(x - unit * 0.032, h * 0.68, unit * 0.064, unit * 0.12)
+      ctx.font = '400 ' + unit * 0.032 + 'px sans-serif'
+      ctx.fillText((id / fps).toFixed(2) + ' s', w / 2, h * 0.9)
+    }
+    requestAnimationFrame(draw)
+  </script>
+</html>
